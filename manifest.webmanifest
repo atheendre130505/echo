@@ -1,8 +1,8 @@
 {
   "name": "Echo",
   "short_name": "Echo",
-  "description": "Music and video player with smart mixes, lyrics and downloads",
-  "start_url": "./#home",
+  "description": "Search a song, play it, keep it offline",
+  "start_url": "./#search",
   "scope": "./",
   "display": "standalone",
   "orientation": "portrait",

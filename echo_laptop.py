@@ -197,15 +197,21 @@ def sync_loop(c):
             gid = gid or find_gist(c)
             repo = repo or ensure_repo(c)
             data = read_gist(gid)
-            todo = [i for i in wanted(data) if not echo_dl.existing(i, str(MUSIC))]
+            # a video that keeps failing (deleted, private) is tried 3 times, then once a week
+            fails = c.setdefault('fails', {})
+            todo = [i for i in wanted(data) if not echo_dl.existing(i, str(MUSIC))
+                    and (fails.get(i, [0, 0])[0] < 3 or time.time() - fails[i][1] > 7 * 86400)]
             if todo:
                 log(f'{len(todo)} songs to download')
             for i in todo[:25]:  # a batch per round; the next round continues
                 try:
                     path, _ = echo_dl.download(i, 'audio', str(MUSIC))
                     log('downloaded', os.path.basename(path))
+                    fails.pop(i, None)
                 except Exception as e:
                     log('download failed', i, str(e)[:160])
+                    fails[i] = [fails.get(i, [0, 0])[0] + 1, time.time()]
+                save_cfg(c)
                 time.sleep(2)
             data = read_gist(gid)  # fresh copy before writing back
             changed = update_inbox(c, repo, data)

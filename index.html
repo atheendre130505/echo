@@ -11,7 +11,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon.svg">
-<link rel="stylesheet" href="style.css?v=10">
+<link rel="stylesheet" href="style.css?v=11">
 </head>
 <body>
 <main id="view"></main>
@@ -27,7 +27,6 @@
 </div>
 
 <nav id="tabs">
-  <a href="#home" data-tab="home"></a>
   <a href="#search" data-tab="search"></a>
   <a href="#library" data-tab="library"></a>
 </nav>
@@ -44,9 +43,6 @@
     <video id="lv" playsinline preload="auto"></video>
     <img id="npArt" alt="">
     <div id="tapHint" hidden>Tap the video once to start playback</div>
-  </div>
-  <div class="np-mode" id="npMode">
-    <button data-mode="audio">Song</button><button data-mode="video">Video</button>
   </div>
   <div class="np-meta">
     <div class="np-meta-t"><h2 id="npTitle"></h2><p id="npArtist"></p></div>
@@ -65,7 +61,6 @@
   </div>
   <div class="np-actions">
     <button id="npDl" class="ib" aria-label="Download"></button>
-    <button id="npRadio" class="ib" aria-label="Song radio"></button>
     <button id="npShare" class="ib" aria-label="Share"></button>
     <button id="npQueue" class="ib" aria-label="Queue"></button>
   </div>
@@ -78,9 +73,9 @@
 
 <div id="sheetWrap" hidden><div class="sheet-scrim"></div><div id="sheet" class="sheet"></div></div>
 <div id="toast" hidden></div>
-<div id="ytfWrap" aria-hidden="true"></div>
 
-<script src="app.js?v=10"></script>
+<script src="match.js?v=11"></script>
+<script src="app.js?v=11"></script>
 <script src="https://www.youtube.com/iframe_api" async></script>
 </body>
 </html>

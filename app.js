@@ -16,19 +16,18 @@ const store = {
 };
 function pruneCache(maxAge = 3 * DAY) {
   for (const k of store.keys()) {
-    if (!/^(mix|s|gen|gly|lrc|chart|rr|ver):/.test(k)) continue;
-    const age = /^(gen|gly|lrc|ver):/.test(k) ? 30 * DAY : maxAge;
+    if (/^(mix|gen|gly|chart|rr|ver|map|s):|^(home|lastSearch)$/.test(k)) { store.del(k); continue; } // left over from older versions
+    if (!/^(yt|lrc):/.test(k)) continue;
+    const age = /^lrc:/.test(k) ? 30 * DAY : maxAge;
     const v = store.get(k); if (!v || !v.at || Date.now() - v.at > age) store.del(k);
   }
 }
 const ta = document.createElement('textarea');
 const decode = s => { ta.innerHTML = s; return ta.value; };
-const norm = s => String(s || '').toLowerCase().normalize('NFKD').replace(/[^a-z0-9ऀ-ॿ؀-ۿ぀-ヿ一-鿿]+/g, '');
+const norm = Match.norm; // same normalisation as the matcher
 const fmt = s => { s = Math.max(0, Math.floor(s || 0)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
 function waitFor(fn, ms = 10000) { return new Promise((res, rej) => { const t0 = Date.now(); (function chk() { if (fn()) return res(); if (Date.now() - t0 > ms) return rej(new Error('timeout')); setTimeout(chk, 100); })(); }); }
-function rng(seed) { let h = 1779033703 ^ String(seed).length; for (const c of String(seed)) { h = Math.imul(h ^ c.charCodeAt(0), 3432918353); h = h << 13 | h >>> 19; } return () => { h = Math.imul(h ^ h >>> 16, 2246822507); h = Math.imul(h ^ h >>> 13, 3266489909); return ((h ^= h >>> 16) >>> 0) / 4294967296; }; }
 const dayKey = () => new Date().toISOString().slice(0, 10);
-const weekKey = () => { const d = new Date(); const j = new Date(d.getFullYear(), 0, 1); return d.getFullYear() + 'w' + Math.ceil(((d - j) / DAY + j.getDay() + 1) / 7); };
 async function pool(items, n, fn) { const out = new Array(items.length); let i = 0; await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => { while (i < items.length) { const k = i++; try { out[k] = await fn(items[k], k); } catch { out[k] = null; } } })); return out; }
 
 /* ───────────────────────── icons ───────────────────────── */
@@ -67,18 +66,17 @@ const P = {
 const ic = n => { const [k, d] = P[n]; return `<svg class="${k}" viewBox="0 0 24 24" aria-hidden="true"><path d="${d}"/></svg>`; };
 
 /* ───────────────────────── state ───────────────────────── */
-const S = Object.assign({ ghToken: '', wifiOnly: true, preferLocal: true, autoplay: true, autoDl: true, mode: 'audio' }, store.get('settings', {}));
-for (const k of ['cobaltUrl', 'cobaltKey', 'dlVia', 'geniusToken', 'ytKey']) delete S[k];
+const S = Object.assign({ ghToken: '', wifiOnly: true, preferLocal: true, autoDl: true, mode: 'audio' }, store.get('settings', {}));
+for (const k of ['cobaltUrl', 'cobaltKey', 'dlVia', 'geniusToken', 'ytKey', 'autoplay']) delete S[k];
 // Settings (incl. keys) are written to localStorage AND IndexedDB, and the browser is asked to keep storage persistent.
 const saveS = () => { store.set('settings', S); try { idb.kvSet('settings', JSON.parse(JSON.stringify(S))).catch(() => {}); navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch {} };
 const META = store.get('meta', {});
-let metaT; const saveMeta = () => { clearTimeout(metaT); metaT = setTimeout(() => store.set('meta', META), 400); };
+let metaT; const saveMeta = () => { clearTimeout(metaT); metaT = setTimeout(() => store.set('meta', Object.fromEntries(Object.entries(META).filter(([, t]) => t && !t.pending))), 400); }; // search results aren't kept
 const LIKES = store.get('likes', []);           // ordered ids, newest last
 const likeSet = new Set(LIKES);
 const EV = store.get('ev', []);                 // listening events
 const PL = store.get('pl', {});                 // playlists
 const DLX = store.get('dlx', {});               // downloads index {id:{audio:size,video:size}}
-let HOME = store.get('home', null);
 
 /* ───────────────────────── track metadata ───────────────────────── */
 const thumb = (id, q = 'mqdefault') => META[id]?.art || (String(id).startsWith('local:') ? 'icon.svg' : `https://i.ytimg.com/vi/${id}/${q}.jpg`);
@@ -118,178 +116,17 @@ async function meta(id) {
 const metas = ids => pool(ids, 6, meta).then(a => a.filter(Boolean));
 const primaryArtist = a => String(a || '').split(/\s*(?:,|&|\bx\b|\bfeat\.?|\bft\.?|\bwith\b|\band\b)\s*/i)[0].trim();
 const akey = a => norm(primaryArtist(a)) || norm(a);
-const songKey = t => akey(t.artist) + '|' + norm(t.title.replace(/\s*[\(\[].*?[\)\]]/g, '').replace(/\s+(ft|feat)\.?\s.*$/i, ''));
 
-/* ───────────────────────── recommendation engine ─────────────────────────
-   Spotify-style, rebuilt from the public description of how it works:
-   1) Taste profile from implicit feedback — full listens (+), early skips
-      under 30 s (−), likes (++), all decaying with a 14-day half-life.
-   2) Candidate generation by collaborative filtering — YouTube "Mix" radio
-      playlists (built from what millions of listeners play together) for
-      your strongest seed tracks; songs appearing in several seed mixes score
-      higher (co-occurrence).
-   3) Ranking — co-occurrence + artist affinity − negative signals −
-      recently-played fatigue + a little exploration noise.
-   4) Diversity re-rank — no artist twice within 3 slots, duplicates removed.
-   Shelves: Daily Mixes (one per taste cluster/top artist, familiar + new),
-   Discover Weekly (only artists you've never played, fixed for the week),
-   On Repeat, Jump Back In, Recently Played, and endless Autoplay radio. */
-// search = you searched and the top song matched; pick = you tapped a search result
-const W = { play: 0.25, done: 1, skip: -1.2, search: 0.6, pick: 0.8 };
-const HALF = 14 * DAY;
-let PROF = null;
+
+/* ───────────────────────── listening history ─────────────────────────
+   Only used for "Recently played" and to decide which songs the laptop
+   should download. Nothing is ever recommended or queued from it. */
 function logEv(k, t) {
-  if (!t || String(t.id).startsWith('local:') && k !== 'play') return;
+  if (!t || String(t.id).startsWith('local:')) return;
   EV.push({ i: t.id, a: akey(t.artist), k, t: Date.now() });
   if (EV.length > 5000) EV.splice(0, EV.length - 5000);
-  store.set('ev', EV); PROF = null; scheduleSync(20000);
+  store.set('ev', EV); scheduleSync(20000);
 }
-function profile() {
-  if (PROF) return PROF;
-  const now = Date.now(), tr = {}, ar = {}, cnt = {}, cnt30 = {}, last = {}, skips = {};
-  for (const e of EV) {
-    const d = Math.pow(0.5, (now - e.t) / HALF), w = (W[e.k] || 0) * d;
-    if (e.i) tr[e.i] = (tr[e.i] || 0) + w; if (e.a) ar[e.a] = (ar[e.a] || 0) + w;
-    if (e.k === 'done') { cnt[e.i] = (cnt[e.i] || 0) + 1; if (now - e.t < 30 * DAY) cnt30[e.i] = (cnt30[e.i] || 0) + 1; }
-    if (e.k === 'skip') skips[e.i] = (skips[e.i] || 0) + 1;
-    if (e.k === 'play') last[e.i] = e.t;
-  }
-  for (const id of LIKES) { tr[id] = (tr[id] || 0) + 3; const m = META[id]; if (m) { const a = akey(m.artist); ar[a] = (ar[a] || 0) + 1.5; } }
-  return PROF = { tr, ar, cnt, cnt30, last, skips };
-}
-const hasHistory = () => EV.some(e => e.k !== 'skip') || LIKES.length > 0;
-/* Searches are taste signals too: what you look for shows intent before you play it.
-   The top matching song gets a search signal (song + its artist). If the query names
-   an artist ("arijit singh"), that artist gets one as well. New artists from a search
-   make Home rebuild your mixes and Release Radar. */
-function logSearch(q, ts) {
-  if (!ts || !ts.length) return;
-  const nq = norm(q), before = profile().ar;
-  const art = ts.map(t => primaryArtist(t.artist)).find(a => { const na = norm(a); return na.length > 2 && (nq.includes(na) || na.includes(nq)); });
-  resolveYT(ts[0]).then(r => {
-    logEv('search', r);
-    if (art && akey(art) !== akey(r.artist)) logEv('search', { id: '', artist: art });
-    store.set('lastSearch', { q, id: r.id, at: Date.now() });
-    if (!(before[akey(r.artist)] > 0)) { HOME = null; store.del('home'); if (RR) RR.at = 0; }
-  }).catch(() => { if (art) logEv('search', { id: '', artist: art }); });
-}
-function logPick(q, t) {
-  resolveYT(t).then(r => { logEv('pick', r); store.set('lastSearch', { q, id: r.id, at: Date.now() }); }).catch(() => {});
-}
-function topTracks(n, filter) {
-  const p = profile();
-  return Object.entries(p.tr).filter(([id, s]) => s > 0 && META[id] && !id.startsWith('local:') && (!filter || filter(META[id]))).sort((a, b) => b[1] - a[1]).slice(0, n).map(x => x[0]);
-}
-function weightedPick(ids, n, r) {
-  const p = profile(), pool_ = ids.slice(), out = [];
-  while (out.length < n && pool_.length) {
-    const ws = pool_.map(id => Math.max(0.05, p.tr[id] || 0.1)); const tot = ws.reduce((a, b) => a + b, 0);
-    let x = r() * tot, k = 0; while (k < ws.length - 1 && (x -= ws[k]) > 0) k++;
-    out.push(pool_.splice(k, 1)[0]);
-  }
-  return out;
-}
-async function candidates(seeds) {
-  const c = new Map();
-  const mixes = await pool(seeds, 1, getMix);
-  mixes.forEach(ids => (ids || []).forEach((id, pos) => c.set(id, (c.get(id) || 0) + 1 + Math.max(0, 0.5 - pos / 50))));
-  return c;
-}
-async function rank(cands, o = {}) {
-  const p = profile(), r = rng(o.seed ?? Math.random());
-  const maxA = Math.max(1, ...Object.values(p.ar));
-  const ids = [...cands.entries()].filter(([id]) => !(o.exclude && o.exclude.has(id))).sort((a, b) => b[1] - a[1]).slice(0, o.pool || 70).map(x => x[0]);
-  const tracks = await metas(ids);
-  const seen = new Set(o.excludeSongs || []);
-  // artist cluster: artists that recur across the candidate mixes are the core of this sound
-  const aw = {}; if (o.cluster) for (const t of tracks) { const a = akey(t.artist); aw[a] = (aw[a] || 0) + (cands.get(t.id) || 0); }
-  const scored = [];
-  for (const t of tracks) {
-    const a = akey(t.artist), known = (p.ar[a] || 0) !== 0 || EV.some(e => e.a === a);
-    let s = Math.log1p(cands.get(t.id) || 0) * 1.2 + ((p.ar[a] || 0) / maxA) * (o.affinity ?? 0.9);
-    if (o.cluster) s += Math.log1p(Math.max(0, aw[a] - (cands.get(t.id) || 0))) * o.cluster;
-    if (likeSet.has(t.id)) s += 0.4;
-    if ((p.tr[t.id] || 0) < 0) s -= 2 + (p.skips[t.id] || 0) * 0.5;
-    if ((p.ar[a] || 0) < -1) s -= 1;
-    if (p.last[t.id] && Date.now() - p.last[t.id] < 4 * 3600e3) s -= 1.5;
-    if (o.novelty === 'new' && known) continue;
-    if (o.novelty === 'familiar' && known) s += 0.6;
-    if (!o.allowVariants && JUNK_RE.test(t.raw || t.title || '')) continue; // making-of, teasers, shorts, reactions… are not songs
-    if (/\b(live|instrumental)\b/i.test(t.raw || '') && !o.allowVariants) s -= 1.2;
-    s += -Math.log(-Math.log(r() * 0.999 + 0.0005)) * 0.35; // gumbel exploration
-    scored.push({ t, s });
-  }
-  scored.sort((a, b) => b.s - a.s);
-  // diversity re-rank
-  const out = [], recentA = [], held = [];
-  for (const x of scored) {
-    const sk = songKey(x.t); if (seen.has(sk)) continue;
-    const a = akey(x.t.artist);
-    if (recentA.slice(-3).includes(a)) { held.push(x); continue; }
-    out.push(x.t); seen.add(sk); recentA.push(a);
-    for (let i = 0; i < held.length; i++) { const h = held[i], ha = akey(h.t.artist); if (!recentA.slice(-3).includes(ha) && !seen.has(songKey(h.t))) { out.push(h.t); seen.add(songKey(h.t)); recentA.push(ha); held.splice(i, 1); i--; } }
-    if (out.length >= Math.ceil((o.n || 25) * 1.6)) break;
-  }
-  for (const h of held) { if (out.length >= Math.ceil((o.n || 25) * 1.6)) break; if (!seen.has(songKey(h.t))) { out.push(h.t); seen.add(songKey(h.t)); } }
-  return verifySongs(out.map(dsAudioOf), o.n || 25);
-}
-const MIX_COLORS = ['#e8115b', '#1e3264', '#8d67ab', '#e1118c', '#148a08', '#bc5900', '#509bf5', '#dc148c'];
-async function buildHome(onShelf) {
-  const p = profile(), now = Date.now();
-  const out = { at: now, day: dayKey(), mixes: [], dw: null };
-  // Daily mixes: cluster by top artists
-  const artists = Object.entries(p.ar).filter(([, s]) => s > 0.3).sort((a, b) => b[1] - a[1]).map(x => x[0]);
-  const used = new Set(), usedIds = new Set(); let k = 0;
-  for (const a of artists) {
-    if (out.mixes.length >= 4) break;
-    if (used.has(a)) continue;
-    const seeds = topTracks(3, m => akey(m.artist) === a); if (!seeds.length) continue;
-    const r = rng(dayKey() + a);
-    const pick = weightedPick(seeds, 2, r);
-    const c = await candidates(pick);
-    seeds.forEach(id => c.set(id, (c.get(id) || 0) + 2));
-    // cluster: artists that co-occur in this mix join the cluster so the next mix covers a different taste
-    const list = await rank(c, { n: 25, seed: dayKey() + a, novelty: 'familiar', exclude: usedIds });
-    if (list.length < 5) continue;
-    const names = []; for (const t of list) { const ak = akey(t.artist); if (p.ar[ak] > 0) used.add(ak); const pa = primaryArtist(t.artist); if (!names.includes(pa)) names.push(pa); }
-    used.add(a); list.slice(0, 12).forEach(t => { if (!seeds.includes(t.id)) usedIds.add(t.id); });
-    const mix = { key: 'daily' + (k + 1), title: 'Daily Mix ' + (k + 1), sub: names.slice(0, 4).join(', ') + ' and more', ids: list.map(t => t.id), color: MIX_COLORS[k % MIX_COLORS.length] };
-    out.mixes.push(mix); k++; onShelf && onShelf(out);
-  }
-  // Discover weekly
-  const wk = weekKey(), prevDW = HOME && HOME.dw && HOME.dw.week === wk ? HOME.dw : null;
-  if (prevDW) out.dw = prevDW;
-  else {
-    const seeds = weightedPick(topTracks(12), 5, rng(wk));
-    if (seeds.length) {
-      const c = await candidates(seeds);
-      const list = await rank(c, { n: 30, seed: wk, novelty: 'new', pool: 120 });
-      if (list.length) out.dw = { key: 'dw', week: wk, title: 'Discover Weekly', sub: 'New music picked for you every week', ids: list.map(t => t.id), color: '#509bf5' };
-    }
-  }
-  onShelf && onShelf(out);
-  return out;
-}
-/* Song radio — "more like what I'm hearing".
-   The song you're on dominates. Its YouTube Mix (songs people play right after it)
-   is the main signal; two hops from that mix and the last couple of songs you
-   actually finished this session are folded in, so songs that show up across
-   several related mixes (the "centre" of that sound) rank highest. Your overall
-   taste only nudges the order a little (affinity 0.35), so the radio stays
-   close to the current song instead of drifting to your usual favourites. */
-async function radioFor(track, exclude = new Set()) {
-  const c = new Map();
-  // early positions in a Mix are the closest matches; the long tail drifts toward general hits
-  const add = (ids, w) => (ids || []).slice(0, 60).forEach((id, pos) => c.set(id, (c.get(id) || 0) + w * Math.max(0.15, 1 - pos / 40)));
-  const base = await getMix(track.id); add(base, 2);
-  const recentGood = PS.session.filter(x => x.done && x.id !== track.id && Date.now() - x.t < 45 * 60e3).slice(-2).map(x => x.id);
-  const hops = (base || []).slice(0, 3);
-  const more = await pool([...recentGood, ...hops], 1, getMix);
-  more.forEach((ids, k) => add(ids, k < recentGood.length ? 0.7 : 0.6));
-  if (!c.size) return [];
-  return rank(c, { n: 30, exclude, excludeSongs: [songKey(track)], affinity: 0.35, pool: 100, cluster: 0.5 });
-}
-function startRadio(t) { if (t) playQueue([t], 0, t.title + ' Radio', 'radio'); }
 
 /* ───────────────────────── YouTube players ───────────────────────── */
 let yt = null, ytReady = false;
@@ -297,38 +134,6 @@ window.onYouTubeIframeAPIReady = () => {
   const pv = { playsinline: 1, controls: 0, rel: 0, iv_load_policy: 3, fs: 0, disablekb: 1, modestbranding: 1, origin: location.origin };
   yt = new YT.Player('yt', { width: '100%', height: '100%', playerVars: pv, events: { onReady: () => { ytReady = true; }, onStateChange: onYTState, onError: onYTError } });
 };
-let mixChain = Promise.resolve();
-function getMix(id) {
-  const c = store.get('mix:' + id);
-  if (c && Date.now() - c.at < 2 * DAY && c.ids.length) return Promise.resolve(c.ids);
-  const p = mixChain.then(() => fetchMix(id));
-  mixChain = p.catch(() => {});
-  return p.then(ids => { store.set('mix:' + id, { at: Date.now(), ids }); return ids; }).catch(() => relatedViaApi(id));
-}
-async function fetchMix(id) {
-  // A fresh hidden player per request: re-using one player returns stale lists.
-  await waitFor(() => window.YT && YT.Player, 20000);
-  return new Promise((res, rej) => {
-    const host = document.createElement('div'); $('#ytfWrap').appendChild(host);
-    const t0 = Date.now(); let p, iv, fin = false;
-    const end = (ok, l) => { if (fin) return; fin = true; clearInterval(iv); clearTimeout(to); try { p.destroy(); } catch {} host.remove(); ok ? res(l.filter(x => x !== id)) : rej(new Error('mix failed')); };
-    const to = setTimeout(() => end(false), 12000);
-    p = new YT.Player(host, { width: 200, height: 200, playerVars: { listType: 'playlist', list: 'RD' + id, mute: 1, autoplay: 0, playsinline: 1, origin: location.origin },
-      events: { onReady: () => { iv = setInterval(() => { let l = []; try { l = p.getPlaylist() || []; } catch {} if (l.length > 2) end(true, l.slice()); }, 200); }, onError: () => end(false) } });
-  });
-}
-async function relatedViaApi(id) {
-  const t = META[id]; if (!t) return [];
-  try { return (await ytSearch(primaryArtist(t.artist) + ' songs')).map(x => x.id).filter(x => x !== id); } catch { return []; }
-}
-async function ytSearch(q) {
-  const ck = 's:' + q.toLowerCase().trim();
-  const c = store.get(ck);
-  if (c && Date.now() - c.at < 7 * DAY) return c.ids.map(i => META[i]).filter(Boolean);
-  const ts = (await jinaSearch(q)).map(v => { const t = trackFrom(v.id, v.title, v.ch); if (v.dur && !t.dur) t.dur = v.dur; return t; });
-  saveMeta(); store.set(ck, { at: Date.now(), ids: ts.map(t => t.id) });
-  return ts;
-}
 /* Keyless YouTube search: the Jina reader renders youtube.com/results and returns it as text. */
 const parseDur = s => s ? String(s).split(':').reduce((a, b) => a * 60 + +b, 0) : 0;
 async function jinaSearch(q) {
@@ -341,17 +146,18 @@ async function jinaSearch(q) {
     if (seen.has(id) || /^Mix\s*[-–]/.test(title)) continue; seen.add(id);
     const after = md.slice(re.lastIndex, re.lastIndex + 600), before = md.slice(Math.max(0, m.index - 800), m.index);
     const ch = after.match(/\[([^\]]+)\]\(https:\/\/www\.youtube\.com\/(?:channel\/|@)/);
+    const vw = after.match(/\n\s*([\d.]+[KMB]?) (?:views )?\d+\s?\w+ ago/);
     const seg = before.slice(before.lastIndexOf('[![Image')), d = seg.match(/\)\s+(\d{1,2}(?::\d{2}){1,2})\s/);
-    out.push({ id, title, ch: ch ? ch[1].trim() : '', dur: d ? parseDur(d[1]) : 0 });
+    out.push({ id, title, ch: ch ? ch[1].trim() : '', dur: d ? parseDur(d[1]) : 0, views: vw ? vw[1] : '' });
   }
   if (!out.length) throw new Error('no results');
   return out;
 }
 
-/* Apple's catalog: instant song search, charts and new releases (no key).
-   These songs are matched to a YouTube video when you play them. */
+/* Search runs on Apple Music's catalog, so every result is a real released song
+   with its exact title, artists, film/album and length. The matching YouTube
+   upload is found when you play it. */
 const CC = () => (S.country || ((navigator.language || 'en-US').split('-')[1] || 'us')).toLowerCase().slice(0, 2);
-const countryName = () => { try { return new Intl.DisplayNames(['en'], { type: 'region' }).of(CC().toUpperCase()); } catch { return CC().toUpperCase(); } };
 const amArt = u => String(u || '').replace(/\/\d+x\d+(bb)?\.(jpg|png)$/, '/600x600bb.jpg');
 function amTrack(o) {
   const t = { id: 'am:' + o.id, title: o.title, artist: o.artist, art: amArt(o.art), dur: o.dur || 0, album: o.album || '', rel: o.rel || '', pending: true };
@@ -360,225 +166,131 @@ function amTrack(o) {
 const amFromApi = x => amTrack({ id: x.trackId, title: x.trackName, artist: x.artistName, art: x.artworkUrl100, dur: (x.trackTimeMillis || 0) / 1000, album: x.collectionName, rel: x.releaseDate });
 async function itunesSearch(q) {
   const r = await fetch(`https://itunes.apple.com/search?media=music&entity=song&limit=25&country=${CC()}&term=${encodeURIComponent(q)}`);
-  const j = await r.json(); const out = (j.results || []).filter(x => x.trackId).map(amFromApi); saveMeta(); return out;
+  const j = await r.json(); const seen = new Set(), asked = Match.versions(q);
+  const special = t => Match.versions(t.title) && Match.versions(t.title) !== asked ? 1 : 0; // originals before live/remix/cover versions
+  return (j.results || []).filter(x => x.trackId && x.kind === 'song').map(amFromApi)
+    .filter(t => { const k = Match.full(t.title) + '|' + akey(t.artist); return !seen.has(k) && seen.add(k); }) // the same song on several albums: once
+    .sort((a, b) => special(a) - special(b));
 }
-const GENRES = [[0, 'Top 50', '#1e3264'], [1263, 'Bollywood', '#e1118c'], [14, 'Pop', '#8d67ab'], [18, 'Hip-Hop', '#bc5900'], [1185, 'Indian Pop', '#e8115b'], [1264, 'Tamil', '#148a08'], [1265, 'Telugu', '#dc148c'], [1266, 'Regional Indian', '#477d95'], [1262, 'Indian', '#a56752'], [21, 'Rock', '#e91429'], [17, 'Dance', '#0d73ec'], [15, 'R&B / Soul', '#503750'], [20, 'Alternative', '#608108'], [7, 'Electronic', '#509bf5'], [51, 'K-Pop', '#e13300'], [1267, 'Devotional', '#7d4b32']];
-const genreName = g => (GENRES.find(x => x[0] === +g) || [0, 'Top 50'])[1];
-async function chart(genre = 0) {
-  const ck = 'chart:' + CC() + ':' + genre, c = store.get(ck);
-  if (c && Date.now() - c.at < 6 * 3600e3) { const l = c.ids.map(i => META[i]).filter(Boolean); if (l.length) return l; }
-  const r = await fetch(`https://itunes.apple.com/${CC()}/rss/topsongs/limit=50${+genre ? '/genre=' + genre : ''}/json`);
-  const j = await r.json(); let e = (j.feed && j.feed.entry) || []; if (!Array.isArray(e)) e = [e];
-  const out = e.map(x => amTrack({ id: x.id.attributes['im:id'], title: x['im:name'].label, artist: x['im:artist'].label, art: x['im:image'][x['im:image'].length - 1].label, album: x['im:collection'] && x['im:collection']['im:name'] && x['im:collection']['im:name'].label, rel: x['im:releaseDate'] && x['im:releaseDate'].label }));
-  saveMeta(); store.set(ck, { at: Date.now(), ids: out.map(t => t.id) }); return out;
+/* ───────── The right upload for a song ─────────
+   match.js decides what counts: the official studio audio or the official music
+   video, nothing else. Candidates come from data/songs.tsv (instant, then checked
+   against YouTube's own title and channel) and from a YouTube search. If no
+   official upload is found, Echo says so instead of playing something else. */
+let DSP = null;
+function loadDS() {  // song name → [[id, artist, seconds]]
+  return DSP || (DSP = fetch('data/meta.json', { cache: 'no-cache' }).then(r => r.json()).catch(() => ({}))
+    .then(m => fetch('data/songs.tsv?u=' + (m.updated || ''))).then(r => r.ok ? r.text() : '')
+    .then(text => {
+      const by = new Map();
+      for (const line of text.split('\n')) { const p = line.split('\t'); if (p.length < 3 || p[0] === 'id') continue; const k = norm(Match.core(p[1])); if (!by.has(k)) by.set(k, []); by.get(k).push([p[0], p[2], +p[6] || 0]); }
+      return by;
+    }).catch(() => new Map()));
 }
-async function releaseRadar() {
-  const p = profile(), seen = new Set(), out = [], cutoff = Date.now() - 150 * DAY;
-  const names = Object.entries(p.ar).filter(([, s]) => s > 0.3).sort((a, b) => b[1] - a[1]).slice(0, 6)
-    .map(([a]) => { const id = topTracks(1, m => akey(m.artist) === a)[0]; return id && primaryArtist(META[id].artist); }).filter(Boolean);
-  for (const n of names) {
-    try {
-      const a = ((await (await fetch(`https://itunes.apple.com/search?entity=musicArtist&limit=3&country=${CC()}&term=${encodeURIComponent(n)}`)).json()).results || []).find(x => norm(x.artistName) === norm(n));
-      if (!a) continue;
-      const l = (await (await fetch(`https://itunes.apple.com/lookup?id=${a.artistId}&entity=song&sort=recent&limit=10&country=${CC()}`)).json()).results || [];
-      l.filter(x => x.wrapperType === 'track' && Date.parse(x.releaseDate) > cutoff).slice(0, 4).forEach(x => { const t = amFromApi(x), k = songKey(t); if (!seen.has(k)) { seen.add(k); out.push(t); } });
-    } catch {}
-  }
-  saveMeta();
-  return out.sort((a, b) => Date.parse(b.rel) - Date.parse(a.rel));
-}
-// words that name a specific version, e.g. "(Dance Mix)", "(Lofi Flip)", "(Punjabi Version)"
-const variantWords = title => (String(title).match(/[\(\[]([^\)\]]+)[\)\]]/g) || []).map(x => x.slice(1, -1)).filter(x => !/^(from|feat|ft\.|with)\b/i.test(x))
-  .flatMap(x => x.toLowerCase().match(/[a-z]{3,}/g) || []).filter(w => !['version', 'the', 'and', 'from', 'original'].includes(w));
-function pickBest(t, list) {
-  const nt = norm(cleanForSearch(t.title)), na = norm(primaryArtist(t.artist)), vw = variantWords(t.title);
-  const variant = vw.length > 0 || /\b(live|remix|cover|acoustic|unplugged|lofi|slowed|reprise)\b/i.test(t.title);
-  let best = null, bs = -1e9;
-  list.forEach((v, i) => {
-    const raw = v.raw || v.title || '', tt = norm(raw), ch = norm(v.ch || '');
-    let s = -i * 0.15;
-    if (nt && tt.includes(nt)) s += 3; else if (nt && nt.length > 4 && nt.includes(norm(v.title))) s += 1;
-    if (na && (tt.includes(na) || ch.includes(na))) s += 2;
-    if (/\s-\stopic$/i.test(v.ch || '')) s += 2.5;            // auto-generated studio audio: exactly the song
-    else if (/vevo$/i.test(v.ch || '')) s += 1;
-    if (/official audio|\((full )?audio\)|\[audio\]|audio song|full audio/i.test(raw)) s += 1.5;
-    if (JUNK_RE.test(raw) && !JUNK_RE.test(t.title)) s -= 5;
-    if (t.dur && v.dur) { const d = Math.abs(t.dur - v.dur); s += d < 4 ? 2 : d < 15 ? 1 : d > 90 ? -3 : 0; }
-    if (!variant && /\b(live|cover|karaoke|8d|slowed|reverb|sped\s*up|nightcore|instrumental|remix|reaction|1 hour|10 hours|teaser|trailer|lofi|lo-fi|status|ringtone)\b/i.test(raw)) s -= 3;
-    if (v.dur > 900) s -= 4;
-    if (vw.length) { const lr = raw.toLowerCase(); s += vw.every(w => lr.includes(w)) ? 2 : -3; }
-    if (s > bs) { bs = s; best = v; }
+const BAD = new Set(store.get('bad', []));   // uploads that turned out wrong, or can't be played outside YouTube
+const markBad = id => { BAD.add(id); store.set('bad', [...BAD].slice(-500)); };
+async function fromCatalog(song) {
+  const rows = (await loadDS()).get(norm(Match.core(song.title))) || [], as = Match.artists(song);
+  const c = rows.filter(([id, a, d]) => !BAD.has(id) && as.some(x => norm(a).includes(x)) && Match.videoLength(song, d)).slice(0, 5);
+  const seen = await pool(c, 5, async ([id, , d]) => {
+    const r = await fetch('https://www.youtube.com/oembed?format=json&url=' + encodeURIComponent('https://www.youtube.com/watch?v=' + id));
+    if (!r.ok) return null;                  // deleted, private or not playable here
+    const j = await r.json(); return { id, title: j.title, ch: j.author_name, dur: d, views: '?' };
   });
-  return bs >= 1 ? best : null;
+  return Match.rank(song, seen.filter(Boolean), BAD);
 }
-/* ───────── Song catalog: data/songs.tsv ─────────
-   Indian and English songs with their YouTube IDs (Wikidata, curated
-   playlists and chart songs, grown weekly by .github/workflows/dataset.yml).
-   Searching it is instant and needs no network after the first load, and
-   matched songs play straight away. */
-const JUNK_RE = /\b(making|behind the scenes|bts|teaser|trailer|promo|interview|reaction|karaoke|8d|slowed|reverb|nightcore|sped\s*up|jukebox|full album|dialogue|scene|status|ringtone|1 hour|10 hours|full movie|episode|vlog|unboxing|tutorial|dance cover|shorts)\b|#shorts/i;
-const DS = { rows: null, byKey: null, loading: null, jp: null, meta: null };
-const dsKey = (artist, title) => norm(primaryArtist(artist)) + '|' + norm(cleanForSearch(title));
-function dsParse(text) {
-  const out = [];
-  for (const line of text.split('\n')) { const p = line.split('\t'); if (p.length < 3 || p[0] === 'id') continue; p.nt = norm(p[1]); p.na = norm(p[2]); out.push(p); }
-  return out;
-}
-function loadDS(jp) {
-  return DS.loading || (DS.loading = fetch('data/meta.json', { cache: 'no-cache' }).then(r => r.json()).catch(() => ({}))
-    .then(m => { DS.meta = m; return fetch('data/songs.tsv?u=' + (m.updated || '')); }).then(r => r.ok ? r.text() : '')
-    .then(t => {
-      DS.rows = dsParse(t); DS.byKey = new Map(); DS.byId = new Map(DS.rows.map(p => [p[0], p]));
-      for (const p of DS.rows) { const k = dsKey(p[2], p[1]), e = DS.byKey.get(k); if (!e || (p[5] === 'a' && e[5] !== 'a')) DS.byKey.set(k, p); }
-      return DS.rows;
-    }).catch(() => (DS.rows = [])));
-}
-function dsTrack(p) {
-  if (!META[p[0]] || !META[p[0]].fixed) META[p[0]] = Object.assign(META[p[0]] || {}, { id: p[0], title: p[1], artist: p[2], year: p[3], kind: p[5], dur: +p[6] || 0, fixed: true });
-  return META[p[0]];
-}
-async function dsFind(t) {
-  await loadDS(); if (!DS.byKey) return null;
-  let p = DS.byKey.get(dsKey(t.artist, t.title));
-  if (!p) {
-    // playlist songs keep the video's wording ("Kesariya | Brahmastra | Arijit Singh"): title + an artist inside it
-    const nt = norm(cleanForSearch(t.title)), arts = String(t.artist).split(/,|&|\bx\b|feat\.?|ft\.?/i).map(norm).filter(a => a.length > 2);
-    if (nt.length >= 4 && arts.length) {
-      let best = 0;
-      for (const r of DS.rows) {
-        if (!r.nt.includes(nt)) continue;
-        const hay = r.nt + r.na; if (!arts.some(a => hay.includes(a))) continue;
-        const sc = (r.nt === nt ? 3 : r.nt.startsWith(nt) ? 2 : 1) + (r[5] === 'a' ? 0.5 : 0) + (t.dur && +r[6] ? (Math.abs(t.dur - +r[6]) < 15 ? 1 : -2) : 0);
-        if (sc > best) { best = sc; p = r; }
-      }
-      if (best < 1) p = null;
-    }
+async function fromYouTube(song) {
+  const name = Match.core(song.title), by = primaryArtist(song.artist), ver = Match.versions(song.title);
+  const film = (String(song.title).match(/[\(\[]\s*from\s+["“”']?(.+?)["“”']?\s*[\)\]]/i) || [])[1] || (Match.film(song) ? Match.core(song.album).replace(/\s+-\s+(single|ep)$/i, '') : '');
+  let best = [], err = null;
+  for (const q of [[name, ver, by], [name, ver, film || by, 'official']]) {
+    try { best = Match.rank(song, await jinaSearch(q.filter(Boolean).join(' ')), BAD); err = null; } catch (e) { if (e.message !== 'no results') err = e; }
+    if (best.length) return best;
   }
-  return p ? dsTrack(p) : null;
+  if (err) throw err;
+  return best;
 }
-// the catalog's audio upload of the same song, if it has one (keeps likes/history on the original id otherwise)
-function dsAudioOf(t) {
-  if (!DS.byKey || !t || t.kind === 'a') return t;
-  const p = DS.byKey.get(dsKey(t.artist, t.title));
-  return p && p[5] === 'a' && p[0] !== t.id ? dsTrack(p) : t;
-}
-async function dsSearch(q, n = 20) {
-  const rows = await loadDS();
-  const toks = q.toLowerCase().split(/\s+/).map(norm).filter(Boolean); if (!toks.length) return [];
-  const nq = norm(q), hits = [];
-  for (const p of rows) {
-    const hay = p.nt + '\u0001' + p.na;
-    if (!toks.every(k => hay.includes(k))) continue;
-    let sc = 0;
-    if (p.nt === nq) sc += 6; else if (p.nt.startsWith(nq)) sc += 3;
-    if (p.na === nq) sc += 4; else if (p.na.startsWith(nq)) sc += 2;
-    if (toks.every(k => p.nt.includes(k))) sc += 1;
-    if (p[5] === 'a') sc += 0.3;
-    sc += Math.min(1, Math.max(0, (+p[3] || 1990) - 1990) / 35);   // gently favour newer songs
-    hits.push([sc, p]);
-  }
-  hits.sort((a, b) => b[0] - a[0]);
-  const seen = new Set(), out = [];
-  for (const [, p] of hits) { const k = dsKey(p[2], p[1]); if (seen.has(k)) continue; seen.add(k); out.push(dsTrack(DS.byKey && DS.byKey.get(k) || p)); if (out.length >= n) break; }
-  return out;
-}
-/* ───────── Is this actually a song? ─────────
-   Echo only plays songs. A track counts as a song when it's in the song
-   catalog, or Apple Music has a song with the same title by an artist named
-   in the video. Anything else (making-of clips, teasers, interviews,
-   reactions, fan edits…) is dropped, and while playing, a track whose length
-   doesn't fit a song is skipped. */
-const LABEL_RE = /^(t-?series|yrf|yash raj|saregama|sony music|zee music|tips|speed records|eros|venus|shemaroo|times music|desi music|white hill|aditya music|lahari|think music|sun ?tv|universal music|warner music|red chillies|rajshri|.*records|.*vevo)/i;
-const isVerified = t => !t || t.pending || String(t.id).startsWith('local:') || (DS.byId && DS.byId.has(t.id)) || (t.fixed && !t.unv);
-async function verifySong(t) {
-  if (!t) return null;
-  if (t.pending || String(t.id).startsWith('local:')) return t;
-  await loadDS().catch(() => {});
-  const row = DS.byId && DS.byId.get(t.id); if (row) return dsTrack(row);
-  if (t.fixed && !t.unv) return t;
-  const ck = 'ver:' + t.id, c = store.get(ck);
-  if (c) return c.ok ? t : null;
-  const raw = t.raw || t.title || '';
-  const fail = () => { store.set(ck, { at: Date.now(), ok: false }); return null; };
-  if (JUNK_RE.test(raw)) return fail();
-  const same = DS.byKey && DS.byKey.get(dsKey(t.artist, t.title));
-  if (same) return dsTrack(same);                       // the catalog's upload of this song
-  const title = cleanForSearch(t.title), label = LABEL_RE.test(t.artist) || LABEL_RE.test(t.ch || '');
-  const r = await fetch(`https://itunes.apple.com/search?media=music&entity=song&limit=10&country=${CC()}&term=${encodeURIComponent(label ? title : primaryArtist(t.artist) + ' ' + title)}`);
-  if (!r.ok) throw new Error('itunes ' + r.status);    // busy: leave it unchecked for now
-  const res = (await r.json()).results || [];
-  const nr = norm(raw + ' ' + (t.ch || '') + ' ' + t.artist);
-  const hit = res.find(x => {
-    const nt = norm(cleanForSearch(x.trackName)); if (nt.length < 2 || !nr.includes(nt)) return false;
-    const arts = String(x.artistName).split(/,|&|\bx\b|feat\.?|ft\.?/i).map(norm).filter(a => a.length > 2);
-    const film = norm(cleanForSearch(x.collectionName || ''));
-    return arts.some(a => nr.includes(a)) || (film.length > 3 && nr.includes(film));
-  });
-  if (!hit) return fail();
-  Object.assign(t, { title: hit.trackName, artist: hit.artistName, art: amArt(hit.artworkUrl100), dur: (hit.trackTimeMillis || 0) / 1000, fixed: true }); delete t.unv; saveMeta();
-  store.set(ck, { at: Date.now(), ok: true });
-  return t;
-}
-async function verifySongs(list, n) {
-  await loadDS().catch(() => {});
-  const out = []; let budget = 14;                     // network checks per list; the rest are checked right before they play
-  for (const t of list) {
-    if (out.length >= n) break;
-    const net = !isVerified(t) && !store.get('ver:' + t.id) && !(DS.byKey && DS.byKey.get(dsKey(t.artist, t.title)));
-    let v;
-    if (net && budget <= 0) { t.unv = true; v = t; }
-    else { if (net) budget--; try { v = await verifySong(t); } catch { t.unv = true; v = t; } }
-    if (v && !out.some(x => x.id === v.id)) out.push(v);
-  }
-  return out;
-}
-// while playing: a "song" that is 40 s or 25 min long, or far off the known length, isn't the song
-function wrongLength(t, d) {
-  if (!d || !t) return false;
-  if (t.dur) return Math.abs(d - t.dur) > Math.max(120, t.dur * 0.5);
-  return d < 60 || d > 900;
+// The song's details live on the upload's id, so likes, playlists and downloads keep working.
+function adopt(song, hits) {
+  const id = hits[0].v.id;
+  META[id] = Object.assign(META[id] || {}, { id, title: song.title, artist: song.artist, art: song.art, album: song.album, dur: song.dur || 0, kind: hits[0].m.kind, alts: hits.slice(1, 4).map(h => h.v.id), fixed: true });
+  saveMeta(); return META[id];
 }
 const resolving = {};
 function resolveYT(t) {
   if (!t || !t.pending) return Promise.resolve(t);
-  const m = store.get('map:' + t.id);
-  if (m && META[m.yt]) return Promise.resolve(META[m.yt]);
+  const m = store.get('mv:' + t.id);
+  if (m && META[m] && !BAD.has(m)) return Promise.resolve(META[m]);
   return resolving[t.id] || (resolving[t.id] = (async () => {
-    const hit = await dsFind(t).catch(() => null);
-    if (hit) { store.set('map:' + t.id, { yt: hit.id }); return hit; }
-    const list = await ytSearch([primaryArtist(t.artist), cleanForSearch(t.title), ...variantWords(t.title)].join(' '));
-    const best = pickBest(t, list); if (!best) throw new Error('not found');
-    // first match wins: another Apple version that maps to the same video must not rename it
-    const r = META[best.id] && META[best.id].fixed ? META[best.id] : (META[best.id] = Object.assign(META[best.id] || {}, { id: best.id, title: t.title, artist: t.artist, art: t.art, album: t.album, dur: t.dur || 0, fixed: true }));
-    saveMeta(); store.set('map:' + t.id, { yt: best.id }); return r;
+    let hits = await fromCatalog(t).catch(() => []);
+    if (!hits.length || !hits[0].m.sure) { const more = await fromYouTube(t).catch(e => { if (!hits.length) throw e; return []; }); if (more.length) hits = [...more, ...hits.filter(h => !more.some(x => x.v.id === h.v.id))].sort((a, b) => b.m.score - a.m.score); }
+    if (!hits.length) throw new Error('no official upload');
+    const r = adopt(t, hits); store.set('mv:' + t.id, r.id); return r;
   })().finally(() => delete resolving[t.id]));
 }
-const ytId = s => { s = String(s || '').trim(); const m = s.match(/(?:v=|youtu\.be\/|shorts\/|embed\/|live\/)([\w-]{11})/); if (m) return m[1]; return /^[\w-]{11}$/.test(s) && /[A-Z0-9_-]/.test(s) && /[a-z]/.test(s) ? s : null; };
+// This upload is wrong (bad length, blocked, or you said so): find the song's next official upload.
+async function findAnother(t) {
+  markBad(t.id);
+  let song = { title: t.title, artist: t.artist, album: t.album || '', dur: t.dur || 0, art: t.art };
+  const next = (t.alts || []).filter(id => !BAD.has(id));
+  let r;
+  if (next.length) r = adopt(song, next.map(id => ({ v: { id }, m: { kind: 'video' } })));
+  else {
+    if (!song.dur || !song.album) { // saved by an older version without Apple's details: look the song up first
+      const want = Match.full(song.title), as = Match.artists(song);
+      const hit = (await itunesSearch(Match.core(song.title) + ' ' + primaryArtist(song.artist))).find(x => Match.full(x.title) === want || (norm(Match.core(x.title)) === norm(Match.core(song.title)) && Match.artists(x).some(a => as.includes(a))));
+      if (!hit) throw new Error('not in Apple Music');
+      song = hit;
+    }
+    const hits = await fromYouTube(song); if (!hits.length) throw new Error('no official upload');
+    r = adopt(song, hits);
+  }
+  swapId(t.id, r.id); return r;
+}
+function swapId(from, to) { // keep likes and playlists pointing at the right upload
+  if (from === to) return;
+  const i = LIKES.indexOf(from);
+  if (i >= 0) { likeSet.delete(from); if (likeSet.has(to)) LIKES.splice(i, 1); else { LIKES[i] = to; likeSet.add(to); } store.set('likes', LIKES); noteLike(from, false); noteLike(to, true); }
+  let ch = false;
+  for (const p of Object.values(PL)) { const k = (p.ids || []).indexOf(from); if (k >= 0) { if (p.ids.includes(to)) p.ids.splice(k, 1); else p.ids[k] = to; p.at = Date.now(); ch = true; } }
+  if (ch) { store.set('pl', PL); scheduleSync(); }
+  store.set('recent', [...new Set(store.get('recent', []).map(x => x === from ? to : x))]);
+}
+const wrongLength = (t, d) => !!d && (t.dur ? !Match.videoLength(t, d) : d < 60 || d > 900);
 
 /* ───────────────────────── playback ───────────────────────── */
 const lv = $('#lv');
-const PS = { q: [], i: -1, ctx: '', ctxKey: '', src: null, playing: false, shuffle: false, repeat: 0, logged: false, startT: 0, orig: null, url: null, session: [], auto: new Set(), skipRun: 0 };
+const PS = { q: [], i: -1, ctx: '', ctxKey: '', src: null, playing: false, shuffle: false, repeat: 0, logged: false, startT: 0, orig: null, url: null };
 const cur = () => PS.q[PS.i] || null;
 function curTime() { if (PS.src === 'local') return lv.currentTime || 0; try { return yt && yt.getCurrentTime ? yt.getCurrentTime() || 0 : 0; } catch { return 0; } }
 function curDur() { if (PS.src === 'local') return isFinite(lv.duration) ? lv.duration : 0; try { return yt && yt.getDuration ? yt.getDuration() || 0 : 0; } catch { return 0; } }
 function playQueue(tracks, i = 0, ctx = '', ctxKey = '') {
-  PS.q = tracks.filter(Boolean).slice(); PS.i = Math.max(0, Math.min(i, PS.q.length - 1)); PS.ctx = ctx; PS.ctxKey = ctxKey; PS.orig = null; PS.auto = new Set(); PS.skipRun = 0;
+  noteSkip();
+  PS.q = tracks.filter(Boolean).slice(); PS.i = Math.max(0, Math.min(i, PS.q.length - 1)); PS.ctx = ctx; PS.ctxKey = ctxKey; PS.orig = null;
   if (PS.shuffle) { const c = PS.q.splice(PS.i, 1)[0]; shuffleArr(PS.q); PS.q.unshift(c); PS.i = 0; }
   loadCur(true);
 }
 function shuffleArr(a) { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
+function dropCur(msg) { // this song can't be played: say so, carry on with your queue if there is one
+  toast(msg, 4500); PS.q.splice(PS.i, 1);
+  if (PS.i < PS.q.length) { loadCur(); return; }
+  PS.i = PS.q.length - 1; pause(); renderPlayer(); renderPP();
+}
+async function replaceCur(t) {
+  if (!navigator.onLine) { toast('You are offline'); return; }
+  pause(); $('#miniArtist').textContent = 'Finding the official upload…';
+  try { const r = await findAnother(t); if (cur() !== t) return; PS.q[PS.i] = r; loadCur(); }
+  catch { if (cur() === t) dropCur(`No other official upload of “${t.title}” found`); }
+}
 async function loadCur(autoplay = true) {
   let t = cur(); if (!t) return;
   if (t.pending) {
-    renderPlayer(); $('#miniArtist').textContent = 'Finding on YouTube…';
+    pause(); renderPlayer(); $('#miniArtist').textContent = 'Finding the official upload…';
     try { const r = await resolveYT(t); if (cur() !== t) return; PS.q[PS.i] = r; t = r; }
-    catch (e) { if (cur() !== t) return; toast(`Couldn't find “${t.title}” on YouTube — skipping`); PS.q.splice(PS.i, 1); if (PS.i < PS.q.length) return loadCur(autoplay); return; }
-  }
-  if (!isVerified(t)) {
-    let v; try { v = await verifySong(t); } catch { v = t; }   // can't check right now: allow, the length check still applies
-    if (cur() !== t) return;
-    if (!v) { PS.q.splice(PS.i, 1); if (PS.i < PS.q.length) return loadCur(autoplay); return; }
-    if (v !== t) { PS.q[PS.i] = v; t = v; }
+    catch (e) {
+      if (cur() !== t) return;
+      dropCur(/no official/.test(e.message) ? `No official upload of “${t.title}” found on YouTube` : `Couldn't reach YouTube search for “${t.title}”. Try again in a moment`); return;
+    }
   }
   PS.logged = false; PS.startT = Date.now(); PS.dlAsked = false; PS.lenChecked = false;
   $('#tapHint').hidden = true;
@@ -597,8 +309,7 @@ async function loadCur(autoplay = true) {
     if (autoplay) setTimeout(() => { if (cur() === t && PS.src === 'yt') { let st; try { st = yt.getPlayerState(); } catch {} if (st !== 1 && st !== 3) { $('#tapHint').hidden = false; if (!$('#np').classList.contains('open')) openNP(); setMode('video', true); } } }, 3500);
   }
   renderPlayer(); loadLyrics(t); setMediaSession(t); paintColor(t);
-  const nx = PS.q[PS.i + 1]; if (nx) (nx.pending ? resolveYT(nx) : verifySong(nx)).catch(() => {});
-  if (S.autoplay && PS.i >= PS.q.length - 2) extendQueue();
+  const nx = PS.q[PS.i + 1]; if (nx) resolveYT(nx).catch(() => {});
 }
 async function pickLocal(t) {
   const d = DLX[t.id]; if (!d) return null;
@@ -606,43 +317,18 @@ async function pickLocal(t) {
   const want = d.audio ? 'audio' : 'video';
   return d[want] ? t.id + ':' + want : null;
 }
-let extending = false;
-async function extendQueue() {
-  if (extending) return; const t = cur(); if (!t || String(t.id).startsWith('local:')) return;
-  extending = true;
-  try {
-    const ex = new Set(PS.q.map(x => x.id));
-    const more = await radioFor(t, ex);
-    const keys = new Set(PS.q.map(songKey));
-    more.filter(m => !keys.has(songKey(m))).slice(0, PS.q.length - PS.i <= 2 ? 25 : 15).forEach(m => { PS.q.push(m); PS.auto.add(m.id); });
-    renderQueueSheetIfOpen();
-  } catch {} finally { extending = false; }
-}
 function onStarted() {
   const t = cur(); if (!t || PS.logged) return; PS.logged = true; logEv('play', t); bumpRecent(t.id);
-  PS.session.push({ id: t.id, t: Date.now(), done: false }); if (PS.session.length > 20) PS.session.shift();
 }
-function markDone(t) { const s = PS.session.slice().reverse().find(x => x.id === t.id); if (s) s.done = true; }
-function onEnded() { const t = cur(); logEv('done', t); if (t) markDone(t); PS.skipRun = 0; if (PS.repeat === 2) { seekTo(0); play(); return; } next(false); }
+// left within the first 30 seconds: not a song to keep, so it isn't downloaded
+function noteSkip() { const t = cur(); if (t && !t.pending && PS.logged && curTime() < 30 && curDur() > 45) logEv('skip', t); }
+function onEnded() { logEv('done', cur()); PS.logged = false; if (PS.repeat === 2) { seekTo(0); play(); return; } next(false); }
+// Plays what you queued (playlist, liked songs, "Add to queue") and then stops.
 function next(user = true) {
-  const t = cur();
-  if (user && t && curTime() < 30 && curDur() > 45) {
-    logEv('skip', t); PS.skipRun++;
-    // adapt like Spotify radio: drop queued radio picks by the artist you just skipped…
-    const a = akey(t.artist);
-    PS.q = PS.q.filter((x, k) => k <= PS.i || !PS.auto.has(x.id) || akey(x.artist) !== a);
-    // …and after two skips in a row, re-steer the rest of the radio from the last song you finished
-    if (PS.skipRun >= 2) {
-      PS.q = PS.q.filter((x, k) => k <= PS.i + 1 || !PS.auto.has(x.id));
-      const good = PS.session.slice().reverse().find(x => x.done);
-      if (good && META[good.id]) radioFor(META[good.id], new Set(PS.q.map(x => x.id))).then(l => { l.slice(0, 20).forEach(m => { PS.q.push(m); PS.auto.add(m.id); }); renderQueueSheetIfOpen(); }).catch(() => {});
-      PS.skipRun = 0;
-    }
-  } else if (user && t && curTime() >= 60) { markDone(t); PS.skipRun = 0; }
+  if (user) noteSkip();
   if (PS.i < PS.q.length - 1) { PS.i++; loadCur(); }
   else if (PS.repeat === 1 && PS.q.length) { PS.i = 0; loadCur(); }
-  else if (S.autoplay) { extendQueue().then(() => { if (PS.i < PS.q.length - 1) { PS.i++; loadCur(); } else { pause(); } }); toast('Finding more songs…'); }
-  else pause();
+  else if (user) toast('That was the last song in your queue', 1600);
 }
 function prev() { if (curTime() > 3 || PS.i === 0) seekTo(0); else { PS.i--; loadCur(); } }
 function play() { if (PS.src === 'local') lv.play().catch(() => {}); else try { yt.playVideo(); } catch {} }
@@ -654,7 +340,7 @@ function onYTState(e) {
   if (e.data === 1) {
     PS.playing = true; $('#tapHint').hidden = true;
     const t = cur(), d = curDur();
-    if (!PS.lenChecked && d) { PS.lenChecked = true; if (wrongLength(t, d)) { store.set('ver:' + t.id, { at: Date.now(), ok: false }); toast(`Skipped “${t.title}”: that upload isn't the song`, 2500); next(false); return; } }
+    if (!PS.lenChecked && d) { PS.lenChecked = true; if (wrongLength(t, d)) { replaceCur(t); return; } }
     onStarted();
   }
   else if (e.data === 2 || e.data === -1 || e.data === 5) PS.playing = false;
@@ -663,9 +349,7 @@ function onYTState(e) {
 }
 function onYTError(e) {
   if (PS.src !== 'yt') return;
-  const t = cur();
-  toast((e.data === 101 || e.data === 150) ? `"${t ? t.title : 'This video'}" can't be played outside YouTube — skipping` : 'Playback error — skipping');
-  setTimeout(() => next(false), 900);
+  const t = cur(); if (t) replaceCur(t); // removed, or not playable outside YouTube
 }
 lv.addEventListener('playing', () => { PS.playing = true; onStarted(); renderPP(); });
 lv.addEventListener('pause', () => { PS.playing = false; renderPP(); });
@@ -721,7 +405,7 @@ function renderPlayer() {
 function setMode(m, temp) {
   if (!temp) m = 'audio';   // audio-only app; video is shown only briefly when a phone needs one tap on the player to start
   $('#np').classList.toggle('video', m === 'video');
-  $$('#npMode button').forEach(b => b.classList.toggle('on', b.dataset.mode === m));
+
 }
 function openNP() { const np = $('#np'); if (np.classList.contains('open')) return; np.classList.add('open'); np.setAttribute('aria-hidden', 'false'); history.pushState({ np: 1 }, ''); }
 function closeNP(fromPop) { const np = $('#np'); if (!np.classList.contains('open')) return; np.classList.remove('open'); np.setAttribute('aria-hidden', 'true'); if (!fromPop && history.state && history.state.np) history.back(); }
@@ -744,7 +428,7 @@ function toggleLike(t) {
   if (!t) return;
   if (likeSet.has(t.id)) { likeSet.delete(t.id); LIKES.splice(LIKES.indexOf(t.id), 1); toast('Removed from Liked Songs'); }
   else { likeSet.add(t.id); LIKES.push(t.id); toast('Added to Liked Songs'); }
-  store.set('likes', LIKES); noteLike(t.id, likeSet.has(t.id)); PROF = null; renderLike();
+  store.set('likes', LIKES); noteLike(t.id, likeSet.has(t.id)); renderLike();
   if (route().name === 'list' && route().arg === 'liked') renderView();
 }
 
@@ -752,7 +436,7 @@ function toggleLike(t) {
    From lrclib.net (free, no key): time-synced lines that follow the song when
    available (tap a line to jump there), plain lyrics otherwise. */
 const LY = { id: null, synced: null, plain: null, status: 'loading' };
-const cleanForSearch = s => String(s).replace(/\s*[\(\[].*?[\)\]]/g, '').replace(/\s+(ft|feat|featuring)\.?\s.*$/i, '').replace(/["“”]/g, '').trim();
+const cleanForSearch = Match.core;
 async function loadLyrics(t) {
   Object.assign(LY, { id: t.id, synced: null, plain: null, status: 'loading' }); renderLyrics();
   if (String(t.id).startsWith('local:')) { LY.status = 'none'; renderLyrics(); return; }
@@ -847,7 +531,7 @@ function syncNow() {
     const key = e => e.i + '|' + e.k + '|' + e.t, have = new Set(EV.map(key));
     for (const r of R.ev || []) { const e = { i: r[0], a: r[1], k: r[2], t: r[3] }; if (!have.has(key(e))) { EV.push(e); have.add(key(e)); } }
     EV.sort((a, b) => a.t - b.t); if (EV.length > 5000) EV.splice(0, EV.length - 5000);
-    store.set('ev', EV); PROF = null; R.ev = EV.map(e => [e.i, e.a, e.k, e.t]);
+    store.set('ev', EV); R.ev = EV.map(e => [e.i, e.a, e.k, e.t]);
     // playlists: newest version of each wins (deleted ones are kept as a marker)
     for (const [id, pl] of Object.entries(R.pl || {})) if (!PL[id] || (pl.at || 0) > (PL[id].at || 0)) PL[id] = pl;
     store.set('pl', PL); R.pl = PL;
@@ -1025,7 +709,7 @@ async function downloadHistory() {
     if (!(await startHelper())) { helperSetup(null, 'audio'); return; }
   }
   const ids = wantedIds();
-  let n = 0; for (const id of ids) { const t = META[id]; if (t && isVerified(t) && queueDl(t)) n++; }
+  let n = 0; for (const id of ids) { const t = META[id]; if (t && queueDl(t)) n++; }
   toast(n ? `Downloading ${n} songs in the background` : 'Everything you listened to is already downloaded');
 }
 async function saveLocal(t, kind, blob) {
@@ -1066,21 +750,24 @@ function trackMenu(t, opts = {}) {
     ${opts.plId ? `<button class="mi" data-a="rmpl">${ic('x')}Remove from this playlist</button>` : ''}
     <button class="mi" data-a="next">${ic('next2')}Play next</button>
     <button class="mi" data-a="queue">${ic('queue')}Add to queue</button>
-    <button class="mi" data-a="radio">${ic('radio')}Go to song radio</button>
     ${String(t.id).startsWith('local:') ? '' : `<button class="mi" data-a="dla">${ic('dl')}Download</button>`}
+    ${String(t.id).startsWith('local:') || t.pending ? '' : `<button class="mi" data-a="fix">${ic('refresh')}Wrong song? Find the right one</button>`}
     ${DLX[t.id] ? `<button class="mi" data-a="rmdl">${ic('trash')}Remove download</button>` : ''}
     ${String(t.id).startsWith('local:') || t.pending ? '' : `<button class="mi" data-a="share">${ic('share')}Share</button><a class="mi" href="https://www.youtube.com/watch?v=${esc(t.id)}" target="_blank" rel="noopener">${ic('yt')}Open on YouTube</a>`}`);
   s.onclick = async e => {
     const b = e.target.closest('[data-a]'); if (!b) return; const a = b.dataset.a; closeSheet();
-    if (t.pending && !['next', 'queue'].includes(a)) { const tn = toast('Finding on YouTube…', 0); try { t = await resolveYT(t); tn.hide(); } catch { tn.set("Couldn't find it on YouTube"); tn.hide(2500); return; } }
+    if (t.pending && !['next', 'queue'].includes(a)) { const tn = toast('Finding on YouTube…', 0); try { t = await resolveYT(t); tn.hide(); } catch { tn.set('No official upload found on YouTube'); tn.hide(2500); return; } }
     if (a === 'like') toggleLike(t);
     else if (a === 'pl') addToPlaylist(t);
-    else if (a === 'rmpl') { const p = PL[opts.plId]; p.ids = p.ids.filter(x => x !== t.id); store.set('pl', PL); renderView(); }
+    else if (a === 'rmpl') { const p = PL[opts.plId]; p.ids = p.ids.filter(x => x !== t.id); p.at = Date.now(); store.set('pl', PL); scheduleSync(); renderView(); }
     else if (a === 'next') { if (!cur()) playQueue([t], 0, 'Queue'); else { PS.q.splice(PS.i + 1, 0, t); toast('Playing next'); } }
     else if (a === 'queue') { if (!cur()) playQueue([t], 0, 'Queue'); else { PS.q.push(t); toast('Added to queue'); } }
-    else if (a === 'radio') go('list/radio:' + t.id);
+    else if (a === 'fix') {
+      if (cur() && cur().id === t.id) { replaceCur(cur()); return; }
+      const tn = toast('Finding the right one…', 0);
+      try { await findAnother(t); tn.set('Replaced with another official upload'); renderView(); } catch { tn.set('No other official upload found'); } tn.hide(2500);
+    }
     else if (a === 'dla') download(t, 'audio');
-    else if (a === 'dlv') download(t, 'video');
     else if (a === 'rmdl') removeLocal(t.id);
     else if (a === 'share') shareTrack(t);
   };
@@ -1091,8 +778,8 @@ function addToPlaylist(t) {
   const s = sheet(`<div class="grab"></div><h3>Add to playlist</h3><button class="mi" data-new="1">${ic('plus')}New playlist</button>` + items.map(([id, p]) => `<button class="mi" data-id="${esc(id)}">${ic('music')}${esc(p.name)} <span class="muted small">· ${p.ids.length}</span></button>`).join(''));
   s.onclick = e => {
     const b = e.target.closest('button'); if (!b) return;
-    if (b.dataset.new) { const n = prompt('Playlist name', 'My playlist #' + (items.length + 1)); if (!n) return; const id = 'p' + Date.now().toString(36); PL[id] = { name: n, ids: [t.id], at: Date.now() }; store.set('pl', PL); closeSheet(); toast('Added to ' + n); }
-    else if (b.dataset.id) { const p = PL[b.dataset.id]; if (!p.ids.includes(t.id)) p.ids.push(t.id); p.at = Date.now(); store.set('pl', PL); closeSheet(); toast('Added to ' + p.name); }
+    if (b.dataset.new) { const n = prompt('Playlist name', 'My playlist #' + (items.length + 1)); if (!n) return; const id = 'p' + Date.now().toString(36); PL[id] = { name: n, ids: [t.id], at: Date.now() }; store.set('pl', PL); scheduleSync(); closeSheet(); toast('Added to ' + n); }
+    else if (b.dataset.id) { const p = PL[b.dataset.id]; if (!p.ids.includes(t.id)) p.ids.push(t.id); p.at = Date.now(); store.set('pl', PL); scheduleSync(); closeSheet(); toast('Added to ' + p.name); }
   };
 }
 function openQueue() {
@@ -1105,16 +792,15 @@ function openQueue() {
 function renderQueueSheet(s) {
   const t = cur();
   s.innerHTML = `<div class="grab"></div><h3>Queue</h3>` + (t ? `<p class="muted small">NOW PLAYING</p>${rowHTML(t, -1, true)}` : '') +
-    `<p class="muted small" style="margin-top:14px">NEXT FROM: ${esc(PS.ctx || 'Queue')}${S.autoplay ? ' · autoplay on' : ''}</p>` +
+    `<p class="muted small" style="margin-top:14px">NEXT FROM: ${esc(PS.ctx || 'Queue')}</p>` +
     PS.q.slice(PS.i + 1).map((x, k) => `<div class="row" data-qi="${PS.i + 1 + k}"><img src="${esc(thumb(x.id))}" alt="" loading="lazy"><div class="rm"><b>${esc(x.title)}</b><span>${esc(x.artist)}</span></div><button class="ib" data-rm="${PS.i + 1 + k}" aria-label="Remove">${ic('x')}</button></div>`).join('') +
-    (PS.q.length - PS.i - 1 === 0 ? '<p class="muted small">Nothing queued — autoplay will pick songs like this one.</p>' : '');
+    (PS.q.length - PS.i - 1 === 0 ? '<p class="muted small">Nothing queued. Use ⋯ → Add to queue on any song.</p>' : '');
 }
-function renderQueueSheetIfOpen() { const s = $('#sheet'); if (!$('#sheetWrap').hidden && s.querySelector('h3') && s.querySelector('h3').textContent === 'Queue') renderQueueSheet(s); }
 
 /* ───────────────────────── settings ───────────────────────── */
 function openSettings() {
   const s = sheet(`<div class="grab"></div><h3>Settings</h3>
-    <label for="sCc">Country for charts and new releases</label>
+    <label for="sCc">Country for search</label>
     <input type="text" id="sCc" value="${esc(CC())}" maxlength="2" placeholder="in" autocomplete="off">
     <div class="help">Two-letter code, e.g. in, us, gb.</div>
     <label for="sGh">Sync with your laptop (GitHub token)</label>
@@ -1123,11 +809,10 @@ function openSettings() {
     <div class="tog"><span>Copy songs from the laptop only on Wi-Fi</span><input type="checkbox" id="sWifi" ${S.wifiOnly ? 'checked' : ''}></div>
     <label>Downloads</label>
     <div class="help" id="hlp">Checking the download helper…</div>
-    <div class="tog"><span>Autoplay similar songs when the queue ends</span><input type="checkbox" id="sAuto" ${S.autoplay ? 'checked' : ''}></div>
     <div class="tog"><span>Play downloaded copy when available (works offline and in background)</span><input type="checkbox" id="sLoc" ${S.preferLocal ? 'checked' : ''}></div>
     <div class="tog"><span>Download every song I listen to (past 30 seconds), using the download helper</span><input type="checkbox" id="sAdl" ${S.autoDl ? 'checked' : ''}></div>
     <div class="bar"><button class="btn acc" id="sSave">Save</button><button class="btn ghost" id="sExp">Back up data</button><label class="btn ghost" style="margin:0;color:var(--tx)">Restore<input type="file" id="sImp" accept="application/json" hidden></label></div>
-    <div class="bar"><button class="btn ghost" id="sRe">Refresh recommendations</button><button class="btn ghost" id="sClr">Clear listening history</button></div>
+    <div class="bar"><button class="btn ghost" id="sClr">Clear listening history</button></div>
     <label>Keep your keys safe</label>
     <div class="help">Your token is saved on this device permanently (in two places, and the browser is asked not to clear them). If the browser's data ever gets wiped, open your restore link once and everything comes back. It's a private link, so keep it to yourself (e.g. in your notes).</div>
     <div class="bar"><button class="btn ghost" id="sLink">Copy restore link</button></div>
@@ -1138,19 +823,18 @@ function openSettings() {
   $('#sLink', s).onclick = () => { const keys = { ghToken: S.ghToken, country: S.country }; navigator.clipboard.writeText(location.origin + location.pathname + '#restore=' + btoa(unescape(encodeURIComponent(JSON.stringify(keys))))).then(() => toast('Restore link copied')); };
   $('#sSave', s).onclick = () => {
     S.country = ($('#sCc').value.trim().toLowerCase().match(/^[a-z]{2}$/) || [''])[0]; S.ghToken = $('#sGh').value.trim(); S.wifiOnly = $('#sWifi').checked;
-    S.autoplay = $('#sAuto').checked; S.preferLocal = $('#sLoc').checked; S.autoDl = $('#sAdl').checked; saveS(); closeSheet(); toast('Saved'); if (S.ghToken) { store.del('syncErr'); syncNow().then(() => { const e = store.get('syncErr'); toast(e ? 'Sync: ' + e : 'Synced with your other devices'); renderView(); }); } renderView();
+    S.preferLocal = $('#sLoc').checked; S.autoDl = $('#sAdl').checked; saveS(); closeSheet(); toast('Saved'); if (S.ghToken) { store.del('syncErr'); syncNow().then(() => { const e = store.get('syncErr'); toast(e ? 'Sync: ' + e : 'Synced with your other devices'); renderView(); }); } renderView();
   };
   $('#sExp', s).onclick = () => {
-    const data = {}; for (const k of store.keys()) if (!/^(mix|s|gen|gly|lrc|chart|rr):/.test(k)) data[k] = store.get(k);
+    const data = {}; for (const k of store.keys()) if (!/^(yt|lrc):/.test(k)) data[k] = store.get(k);
     const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: 'application/json' })); a.download = 'echo-backup-' + dayKey() + '.json'; a.click();
   };
   $('#sImp', s).onchange = async e => { try { const d = JSON.parse(await e.target.files[0].text()); for (const [k, v] of Object.entries(d)) store.set(k, v); toast('Restored — reloading'); setTimeout(() => location.reload(), 800); } catch { toast('That file is not an Echo backup'); } };
-  $('#sRe', s).onclick = () => { closeSheet(); HOME = null; store.del('home'); go('home'); };
-  $('#sClr', s).onclick = () => { if (!confirm('Clear listening history? Likes, playlists and downloads are kept.')) return; EV.length = 0; store.set('ev', EV); store.set('recent', []); store.del('home'); HOME = null; PROF = null; closeSheet(); renderView(); };
+  $('#sClr', s).onclick = () => { if (!confirm('Clear listening history? Likes, playlists and downloads are kept.')) return; EV.length = 0; store.set('ev', EV); store.set('recent', []); closeSheet(); renderView(); };
 }
 
 /* ───────────────────────── views ───────────────────────── */
-const route = () => { const h = decodeURIComponent(location.hash.slice(1)) || 'home'; const [name, ...rest] = h.split('/'); return { name, arg: rest.join('/') }; };
+const route = () => { const h = decodeURIComponent(location.hash.slice(1)) || 'search'; const [name, ...rest] = h.split('/'); return { name, arg: rest.join('/') }; };
 const go = h => { if (location.hash === '#' + h) renderView(); else location.hash = h; };
 window.addEventListener('hashchange', () => { closeSheet(); renderView(); });
 window.addEventListener('popstate', () => { if ($('#np').classList.contains('open') && !(history.state && history.state.np)) closeNP(true); });
@@ -1162,134 +846,38 @@ function rowHTML(t, i, noMenu) {
 function bindRows(root, tracks, ctx, ctxKey, opts = {}) {
   root.onclick = e => {
     const m = e.target.closest('[data-menu]'); if (m) { e.stopPropagation(); trackMenu(tracks[+m.dataset.menu], opts); return; }
-    const r = e.target.closest('.row[data-i]'); if (r) { const i = +r.dataset.i; if (cur() && cur().id === tracks[i].id) { openNP(); return; } if (opts.onPick) opts.onPick(tracks[i]); opts.radio ? startRadio(tracks[i]) : playQueue(tracks, i, ctx, ctxKey); }
+    const r = e.target.closest('.row[data-i]'); if (r) { const i = +r.dataset.i; if (cur() && cur().id === tracks[i].id) { openNP(); return; } opts.single ? playQueue([tracks[i]], 0, ctx, ctxKey) : playQueue(tracks, i, ctx, ctxKey); }
   };
-}
-function cardHTML(c) {
-  let cov;
-  if (c.kind === 'liked') cov = `<div class="liked-cov" style="width:100%;height:100%">${ic('heartF')}</div>`;
-  else if (c.ids && c.ids.length >= 4 && c.collage) cov = `<div class="collage">${c.ids.slice(0, 4).map(id => `<img src="${esc(thumb(id))}" alt="" loading="lazy">`).join('')}</div>`;
-  else cov = `<img src="${esc(thumb(c.ids ? c.ids[0] : c.id))}" alt="" loading="lazy">`;
-  return `<button class="card" data-go="${esc(c.go || '')}" data-play="${esc(c.play || '')}" data-cq="${esc(c.cq || '')}" data-rq="${esc(c.rq || '')}"><div class="cov">${cov}${c.color ? `<i class="tag" style="background:${c.color}"></i><div class="band">${esc(c.title)}</div>` : ''}</div><b>${esc(c.title)}</b><span>${esc(c.sub || '')}</span></button>`;
-}
-function greeting() { const h = new Date().getHours(); return h < 5 ? 'Good night' : h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening'; }
-const BEC = {};
-let homeBuilding = null, rrBuilding = null, RR = store.get('rr:list', null);
-const skelCards = n => Array.from({ length: n }, () => '<div class="card"><div class="cov skel"></div><b class="muted">&nbsp;</b></div>').join('');
-const chartCards = () => GENRES.slice(0, 10).map(([g, n, c]) => `<button class="card" data-go="list/chart:${g}"><div class="cov genre-cov" style="background:${c}"><span>${esc(n)}</span><small>${g ? 'Top songs' : esc(countryName())}</small></div><b>${esc(g ? n + ' — Top songs' : 'Top 50 — ' + countryName())}</b><span>Updated daily</span></button>`).join('');
-function playChart(g, i) { chart(g).then(list => startRadio(list[i])).catch(() => toast('Charts unavailable right now')); }
-async function viewHome() {
-  const recent = store.get('recent', []);
-  const quick = [];
-  if (LIKES.length) quick.push(`<button class="qi" data-go="list/liked"><div class="cov liked-cov">${ic('heartF')}</div><span>Liked Songs</span></button>`);
-  if (RR && RR.ids.length) quick.push(`<button class="qi" data-go="list/rr"><img src="${esc(thumb(RR.ids[0]))}" alt=""><span>Release Radar</span></button>`);
-  (HOME && HOME.mixes || []).slice(0, 2).forEach(m => quick.push(`<button class="qi" data-go="list/${m.key}"><img src="${esc(thumb(m.ids[0]))}" alt=""><span>${esc(m.title)}</span></button>`));
-  if (HOME && HOME.dw) quick.push(`<button class="qi" data-go="list/dw"><img src="${esc(thumb(HOME.dw.ids[0]))}" alt=""><span>Discover Weekly</span></button>`);
-  recent.slice(0, 8 - quick.length).forEach(id => META[id] && quick.push(`<button class="qi" data-play="${esc(id)}"><img src="${esc(thumb(id))}" alt=""><span>${esc(META[id].title)}</span></button>`));
-  V.innerHTML = `<div class="top"><h1>${greeting()}</h1><button class="ib" id="gear" aria-label="Settings">${ic('gear')}</button></div>
-    ${quick.length ? `<div class="quick">${quick.slice(0, 6).join('')}</div>` : ''}
-    <div id="hs"></div>`;
-  $('#gear').onclick = openSettings;
-  const hs = $('#hs');
-  const trending = `<h3 class="sh">Trending in ${esc(countryName())}</h3><div class="shelf" id="trend">${skelCards(4)}</div>`;
-  const draw = () => {
-    let h = '';
-    if (!hasHistory()) {
-      h += `<div class="note"><b>Welcome to Echo.</b> Tap any song to start, or search for anything. Echo learns from what you play, skip and like, then builds your Daily Mixes, Discover Weekly and Release Radar.</div>`;
-      h += trending + `<h3 class="sh">Charts</h3><div class="shelf">${chartCards()}</div>`;
-    } else {
-      const mixes = (HOME && HOME.mixes || []).map(m => ({ title: m.title, sub: m.sub, ids: m.ids, color: m.color, go: 'list/' + m.key }));
-      if (HOME && HOME.dw) mixes.unshift({ title: 'Discover Weekly', sub: HOME.dw.sub, ids: HOME.dw.ids, color: HOME.dw.color, go: 'list/dw', collage: true });
-      if (RR && RR.ids.length) mixes.unshift({ title: 'Release Radar', sub: 'New songs from artists you play', ids: RR.ids, color: '#e8115b', go: 'list/rr', collage: true });
-      const onRepeat = Object.entries(profile().cnt30).filter(([id, n]) => n >= 2 && META[id]).sort((a, b) => b[1] - a[1]).map(x => x[0]);
-      if (onRepeat.length >= 3) mixes.push({ title: 'On Repeat', sub: 'Songs you love right now', ids: onRepeat, go: 'list/repeat', collage: true });
-      const last = (cur() && !cur().pending && !String(cur().id).startsWith('local:')) ? cur() : META[recent.find(id => META[id] && !String(id).startsWith('local:'))];
-      if (last) h += `<h3 class="sh">More like ${esc(last.title)}</h3><div class="shelf sim" data-seed="${esc(last.id)}">${skelCards(4)}</div>`;
-      const ls = store.get('lastSearch');
-      if (ls && Date.now() - ls.at < 7 * DAY && META[ls.id] && (!last || ls.id !== last.id)) h += `<h3 class="sh">Because you searched “${esc(ls.q)}”</h3><div class="shelf sim" data-seed="${esc(ls.id)}">${skelCards(4)}</div>`;
-      h += `<h3 class="sh">Made for you</h3><div class="shelf">${mixes.map(cardHTML).join('') || ''}${homeBuilding || rrBuilding ? '<div class="card"><div class="cov skel"></div><b class="muted">Mixing…</b></div>' : ''}</div>`;
-      if (recent.length) h += `<h3 class="sh">Recently played</h3><div class="shelf">${recent.filter(id => META[id]).slice(0, 15).map(id => cardHTML({ title: META[id].title, sub: META[id].artist, id, play: id })).join('')}</div>`;
-      const p = profile(), now = Date.now();
-      const jump = Object.entries(p.cnt).filter(([id, n]) => n >= 2 && META[id] && (!p.last[id] || now - p.last[id] > 10 * DAY)).sort((a, b) => b[1] - a[1]).slice(0, 15).map(x => x[0]);
-      if (jump.length) h += `<h3 class="sh">Jump back in</h3><div class="shelf">${jump.map(id => cardHTML({ title: META[id].title, sub: META[id].artist, id, play: id })).join('')}</div>`;
-      const topA = Object.entries(p.ar).filter(([, s]) => s > 0).sort((a, b) => b[1] - a[1]).slice(0, 8);
-      if (topA.length) {
-        const cards = topA.map(([a]) => { const id = topTracks(1, m => akey(m.artist) === a)[0]; return id ? cardHTML({ title: primaryArtist(META[id].artist) + ' Radio', sub: 'Based on ' + META[id].title, id, go: 'list/radio:' + id }) : ''; }).join('');
-        h += `<h3 class="sh">Your top artist radios</h3><div class="shelf">${cards}</div>`;
-      }
-      h += trending;
-      h += `<h3 class="sh">Charts</h3><div class="shelf">${chartCards()}</div>`;
-    }
-    hs.innerHTML = h;
-    for (const bc of $$('.shelf.sim')) { const sid = bc.dataset.seed; (BEC[sid] ? Promise.resolve(BEC[sid]) : radioFor(META[sid]).then(l => (BEC[sid] = l)))
-      .then(l => { if (!document.body.contains(bc)) return; bc.innerHTML = l.slice(0, 20).map(t => cardHTML({ title: t.title, sub: t.artist, id: t.id, rq: t.id })).join('') || '<p class="muted small">Play a bit more to see similar songs.</p>'; })
-      .catch(() => { bc.innerHTML = ''; }); }
-    const tr = $('#trend');
-    if (tr) chart(0).then(ts => { if (!document.body.contains(tr)) return; tr.innerHTML = ts.slice(0, 25).map((t, i) => cardHTML({ title: t.title, sub: t.artist, id: t.id, cq: '0:' + i })).join(''); })
-      .catch(() => { tr.innerHTML = '<p class="muted small">Charts unavailable right now.</p>'; });
-  };
-  draw();
-  V.onclick = e => {
-    const g = e.target.closest('[data-go]'); if (g && g.dataset.go) { go(g.dataset.go); return; }
-    const rq = e.target.closest('[data-rq]'); if (rq && rq.dataset.rq) { startRadio(META[rq.dataset.rq]); return; }
-    const c = e.target.closest('[data-cq]'); if (c && c.dataset.cq) { const [gg, i] = c.dataset.cq.split(':'); playChart(gg, +i); return; }
-    const p = e.target.closest('[data-play]'); if (p && p.dataset.play) { const t = META[p.dataset.play]; if (t) startRadio(t); }
-  };
-  if (hasHistory() && (!HOME || HOME.day !== dayKey() || Date.now() - HOME.at > 6 * 3600e3) && !homeBuilding) {
-    homeBuilding = buildHome(partial => { HOME = Object.assign({}, HOME || {}, partial, { at: HOME ? HOME.at : 0 }); if (route().name === 'home') draw(); })
-      .then(h => { HOME = h; store.set('home', h); }).catch(() => {}).finally(() => { homeBuilding = null; if (route().name === 'home') draw(); });
-    draw();
-  }
-  if (hasHistory() && (!RR || Date.now() - RR.at > 12 * 3600e3) && !rrBuilding) {
-    rrBuilding = releaseRadar().then(ts => { RR = { at: Date.now(), ids: ts.map(t => t.id) }; store.set('rr:list', RR); }).catch(() => {})
-      .finally(() => { rrBuilding = null; if (route().name === 'home') draw(); });
-  }
 }
 function viewSearch(q = '') {
   const recentQ = store.get('recentQ', []);
-  V.innerHTML = `<div class="top"><h1>Search</h1></div>
-    <div class="sbox"><form id="sf">${ic('search')}<input id="sq" type="search" enterkeyhint="search" placeholder="Songs, artists, albums" value="${esc(q)}" autocomplete="off"></form></div>
+  V.innerHTML = `<div class="top"><h1>Search</h1><button class="ib" id="gear" aria-label="Settings">${ic('gear')}</button></div>
+    <div class="sbox"><form id="sf">${ic('search')}<input id="sq" type="search" enterkeyhint="search" placeholder="Song, artist or film" value="${esc(q)}" autocomplete="off"></form></div>
     <div id="sr"></div>`;
+  $('#gear').onclick = openSettings;
   const inp = $('#sq'), sr = $('#sr');
-  const browse = () => {
-    sr.innerHTML = (recentQ.length ? `<h3 class="sh">Recent searches</h3><div class="recent-q">${recentQ.map(x => `<button class="chip" data-q="${esc(x)}">${esc(x)}</button>`).join('')}</div>` : '') +
-      `<h3 class="sh">Browse charts</h3><div class="genres">${GENRES.map(([g, n, c]) => `<button class="genre" style="background:${c}" data-go="list/chart:${g}">${esc(n)}</button>`).join('')}</div>`;
+  const idle = () => {
+    sr.innerHTML = recentQ.length ? `<h3 class="sh">Recent searches</h3><div class="recent-q">${recentQ.map(x => `<button class="chip" data-q="${esc(x)}">${esc(x)}</button>`).join('')}</div>`
+      : '<p class="empty">Search for a song, tap it, and it plays.</p>';
   };
-  const mine = () => new Set([...LIKES, ...store.get('recent', []), ...EV.map(e => e.i), ...Object.values(PL).flatMap(p => p.ids), ...Object.keys(DLX)]);
-  const localResults = s => { const n = norm(s); if (!n) return []; const ids = mine(); return [...ids].map(i => META[i]).filter(t => t && t.title && !t.pending && isVerified(t) && (norm(t.title).includes(n) || norm(t.artist).includes(n))).slice(0, 5); };
+  // songs you already have, so they're found offline too
+  const mine = s => { const w = Match.words(s); return w.length ? [...new Set([...Object.keys(DLX), ...LIKES, ...Object.values(PL).flatMap(p => p.ids || [])])].map(i => META[i]).filter(t => t && t.title && w.every(x => norm(t.title + ' ' + t.artist).includes(x))).slice(0, 5) : []; };
   let tok = 0;
-  const show = async (s, remote) => {
-    const my = ++tok;
-    const loc = localResults(s);
-    sr.innerHTML = (loc.length ? `<h3 class="sh">In your library</h3><div id="srl">${loc.map((t, i) => rowHTML(t, i)).join('')}</div>` : '') +
-      `<div id="srd"></div><div id="sra"><h3 class="sh">More songs</h3><p class="muted small">Searching…</p></div>`;
-    if (loc.length) bindRows($('#srl'), loc, 'Search: ' + s, '', { radio: true, onPick: t => logPick(s, t) });
-    let dsHits = [];
-    dsSearch(s).then(ts => {
-      if (my !== tok || !ts.length) return; dsHits = ts; const el = $('#srd');
-      el.innerHTML = '<h3 class="sh">Songs</h3>' + ts.map((t, i) => rowHTML(t, i)).join('');
-      bindRows(el, ts, 'Search: ' + s, '', { radio: true, onPick: t => logPick(s, t) });
-      if (remote) logSearch(s, ts);
-    }).catch(() => {});
-    itunesSearch(s).then(ts => {
-      if (my !== tok) return; const el = $('#sra');
-      if (!ts.length) { el.innerHTML = dsHits.length ? '' : '<p class="muted small" style="margin-top:12px">No songs found.</p>'; return; }
-      const have = new Set(dsHits.map(songKey)); ts = ts.filter(t => !have.has(songKey(t)));
-      if (!ts.length) { el.innerHTML = ''; return; }
-      el.innerHTML = `<h3 class="sh">${dsHits.length ? 'More songs' : 'Songs'}</h3>` + ts.map((t, i) => rowHTML(t, i)).join('');
-      bindRows(el, ts, 'Search: ' + s, '', { radio: true, onPick: t => logPick(s, t) });
-      if (remote && !dsHits.length) logSearch(s, ts);
-    }).catch(() => { if (my === tok) $('#sra').innerHTML = ''; });
-    if (!remote) return;
-    store.set('recentQ', [s, ...recentQ.filter(x => x.toLowerCase() !== s.toLowerCase())].slice(0, 10));
+  const show = async (s, entered) => {
+    const my = ++tok, loc = mine(s);
+    sr.innerHTML = (loc.length ? `<h3 class="sh">In your library</h3><div id="srl">${loc.map((t, i) => rowHTML(t, i)).join('')}</div>` : '') + '<div id="sra"><p class="muted small" style="margin-top:16px">Searching…</p></div>';
+    if (loc.length) bindRows($('#srl'), loc, 'Search', '', { single: true });
+    if (entered) store.set('recentQ', [s, ...recentQ.filter(x => x.toLowerCase() !== s.toLowerCase())].slice(0, 10));
+    let ts; try { ts = await itunesSearch(s); } catch { if (my === tok) $('#sra').innerHTML = '<p class="empty">Search didn’t answer. Check your connection and try again.</p>'; return; }
+    if (my !== tok) return; const el = $('#sra');
+    el.innerHTML = ts.length ? '<h3 class="sh">Songs</h3>' + ts.map((t, i) => rowHTML(t, i)).join('') : '<p class="empty">No songs found.</p>';
+    bindRows(el, ts, 'Search', '', { single: true });
+    if (entered && ts[0]) resolveYT(ts[0]).catch(() => {}); // get the top result ready so it starts quickly
   };
-  let deb; inp.oninput = () => { clearTimeout(deb); deb = setTimeout(() => inp.value.trim() ? show(inp.value.trim(), false) : browse(), 450); };
-  $('#sf').onsubmit = e => { e.preventDefault(); inp.blur(); const s = inp.value.trim(); if (s) { history.replaceState(null, '', '#search/' + encodeURIComponent(s)); show(s, true); } };
-  sr.addEventListener('click', e => {
-    const c = e.target.closest('[data-q]'); if (c) { inp.value = c.dataset.q; $('#sf').requestSubmit(); return; }
-    const g = e.target.closest('[data-go]'); if (g) go(g.dataset.go);
-  });
-  if (q) show(q, true); else browse();
+  let deb; inp.oninput = () => { clearTimeout(deb); deb = setTimeout(() => { const s = inp.value.trim(); if (s) show(s, false); else { tok++; idle(); } }, 450); };
+  $('#sf').onsubmit = e => { e.preventDefault(); clearTimeout(deb); inp.blur(); const s = inp.value.trim(); if (s) { history.replaceState(null, '', '#search/' + encodeURIComponent(s)); show(s, true); } };
+  sr.addEventListener('click', e => { const c = e.target.closest('[data-q]'); if (c) { inp.value = c.dataset.q; $('#sf').requestSubmit(); } });
+  if (q) show(q, true); else idle();
 }
 function viewLibrary() {
   const pls = Object.entries(PL).filter(([, p]) => !p.del).sort((a, b) => b[1].at - a[1].at);
@@ -1299,7 +887,6 @@ function viewLibrary() {
     <div class="row" data-go="list/liked"><div class="cov liked-cov">${ic('heartF')}</div><div class="rm"><b>Liked Songs</b><span>Playlist · ${LIKES.length} songs</span></div></div>
     <div class="row" data-go="list/dl"><div class="cov dl-cov">${ic('dl')}</div><div class="rm"><b>Downloads</b><span>Available offline · ${nd} ${nd === 1 ? 'item' : 'items'}</span></div></div>
     <div class="row" data-go="list/recent"><div class="cov hist-cov">${ic('clock')}</div><div class="rm"><b>Recently played</b><span>History</span></div></div>
-    ${(HOME && HOME.mixes || []).map(m => `<div class="row" data-go="list/${m.key}"><img src="${esc(thumb(m.ids[0]))}" alt=""><div class="rm"><b>${esc(m.title)}</b><span>Made for you</span></div></div>`).join('')}
     ${pls.map(([id, p]) => `<div class="row" data-go="list/pl:${esc(id)}">${p.ids[0] ? `<img src="${esc(thumb(p.ids[0]))}" alt="">` : `<div class="cov pl-cov">${ic('music')}</div>`}<div class="rm"><b>${esc(p.name)}</b><span>Playlist · ${p.ids.length} songs</span></div></div>`).join('')}
     </div>`;
   $('#gear').onclick = openSettings;
@@ -1310,60 +897,45 @@ async function resolveList(key) {
   if (key === 'liked') return { title: 'Liked Songs', sub: LIKES.length + ' songs', ids: LIKES.slice().reverse(), kind: 'liked', hc: '#4a2bd4' };
   if (key === 'recent') return { title: 'Recently played', sub: 'Your listening history', ids: store.get('recent', []), hc: '#7a3b00' };
   if (key === 'dl') return { title: 'Downloads', sub: 'Plays offline, even in the background', ids: Object.entries(DLX).sort((a, b) => (b[1].at || 0) - (a[1].at || 0)).map(x => x[0]), kind: 'dl', hc: '#0d6b3a' };
-  if (key === 'repeat') { const c = profile().cnt30; return { title: 'On Repeat', sub: 'Songs you love right now', ids: Object.entries(c).filter(([, n]) => n >= 2).sort((a, b) => b[1] - a[1]).map(x => x[0]).slice(0, 30) }; }
-  if (key === 'dw') return HOME && HOME.dw ? { title: 'Discover Weekly', sub: HOME.dw.sub + ' · refreshes Monday', ids: HOME.dw.ids, hc: '#509bf5' } : null;
-  if (key.startsWith('daily')) { const m = HOME && HOME.mixes.find(x => x.key === key); return m ? { title: m.title, sub: m.sub, ids: m.ids, hc: m.color } : null; }
-  if (key === 'rr') return RR && RR.ids.length ? { title: 'Release Radar', sub: 'New songs from artists you play · updated daily', ids: RR.ids, hc: '#e8115b' } : null;
-  if (key.startsWith('chart:')) {
-    const g = key.slice(6), ts = await chart(g), gc = GENRES.find(x => x[0] === +g);
-    return { title: +g ? genreName(g) + ' — Top songs' : 'Top 50 — ' + countryName(), sub: 'Most popular in ' + countryName() + ' right now · updated daily', ids: ts.map(t => t.id), hc: gc ? gc[2] : '#1e3264' };
-  }
   if (key.startsWith('pl:')) { const p = PL[key.slice(3)]; return p && !p.del ? { title: p.name, sub: p.ids.length + ' songs', ids: p.ids.slice(), plId: key.slice(3) } : null; }
-  if (key.startsWith('radio:')) {
-    const id = key.slice(6), seed = await meta(id).catch(() => null); if (!seed) return null;
-    const list = await radioFor(seed);
-    return { title: primaryArtist(seed.artist) + ' — ' + seed.title + ' Radio', sub: 'Songs like ' + seed.title, ids: [seed.id, ...list.map(t => t.id)] };
-  }
   return null;
 }
 async function viewList(key) {
-  V.innerHTML = `<div class="lh"><button class="ib back" id="bk">${ic('back')}</button><div class="bigcov skel"></div><div class="lh-info"><h2>&nbsp;</h2><p>${key.startsWith('radio:') ? 'Tuning the radio…' : '&nbsp;'}</p></div></div>`;
-  $('#bk').onclick = () => history.length > 1 ? history.back() : go('home');
+  V.innerHTML = `<div class="lh"><button class="ib back" id="bk">${ic('back')}</button><div class="bigcov skel"></div><div class="lh-info"><h2>&nbsp;</h2><p>&nbsp;</p></div></div>`;
+  $('#bk').onclick = () => history.length > 1 ? history.back() : go('library');
   const L = await resolveList(key).catch(() => null);
   if (route().arg !== key) return;
-  if (!L) { V.innerHTML += '<p class="empty">This list isn’t available yet — it will appear after you listen a bit more.</p>'; return; }
+  if (!L) { V.innerHTML += '<p class="empty">This list doesn’t exist any more.</p>'; return; }
   const tracks = (await metas(L.ids)).filter(Boolean);
   if (route().arg !== key) return;
   const cover = L.kind === 'liked' ? `<div class="liked-cov">${ic('heartF')}</div>` : L.kind === 'dl' ? `<div class="dl-cov">${ic('dl')}</div>` : tracks.length >= 4 ? `<div class="collage">${tracks.slice(0, 4).map(t => `<img src="${esc(thumb(t.id))}" alt="">`).join('')}</div>` : tracks[0] ? `<img src="${esc(thumb(tracks[0].id, 'hqdefault'))}" alt="">` : `<div class="pl-cov">${ic('music')}</div>`;
   V.innerHTML = `<div class="lh" style="--hc:${esc(L.hc || '#3a3a3a')}"><button class="ib back" id="bk">${ic('back')}</button><div class="bigcov">${cover}</div>
     <div class="lh-info"><h2>${esc(L.title)}</h2><p>${esc(L.sub || '')}</p></div>
-    <div class="lh-act">${L.kind === 'dl' ? `<button class="btn ghost" id="dlAll">Download all I've listened to</button><label class="ib" title="Import file">${ic('upload')}<input type="file" id="imp" accept="audio/*,video/*" multiple hidden></label>` : ''}${L.plId ? `<button class="ib" id="plDel" aria-label="Delete playlist">${ic('trash')}</button>` : ''}${key.startsWith('daily') || key.startsWith('radio:') ? `<button class="ib" id="reroll" aria-label="Refresh">${ic('refresh')}</button>` : ''}<span class="sp"></span>
+    <div class="lh-act">${L.kind === 'dl' ? `<button class="btn ghost" id="dlAll">Download all I've listened to</button><label class="ib" title="Import file">${ic('upload')}<input type="file" id="imp" accept="audio/*,video/*" multiple hidden></label>` : ''}${L.plId ? `<button class="ib" id="plDel" aria-label="Delete playlist">${ic('trash')}</button>` : ''}<span class="sp"></span>
       <button class="ib${PS.shuffle ? ' on' : ''}" id="lShuf" aria-label="Shuffle">${ic('shuffle')}</button><button class="playbig" id="lPlay" aria-label="Play">${ic('play')}</button></div></div>
     <div id="lt">${tracks.length ? tracks.map((t, i) => rowHTML(t, i)).join('') : `<p class="empty">${L.kind === 'dl' ? 'No downloads yet. Use ⋯ → Download on any song, or import a file with the upload button.' : L.plId ? 'Empty playlist — add songs with ⋯ → Add to playlist.' : 'Nothing here yet.'}</p>`}</div>`;
-  $('#bk').onclick = () => history.length > 1 ? history.back() : go('home');
+  $('#bk').onclick = () => history.length > 1 ? history.back() : go('library');
   $('#lPlay').onclick = () => tracks.length && playQueue(tracks, 0, L.title, key);
   $('#lShuf').onclick = () => { PS.shuffle = !PS.shuffle; $('#lShuf').classList.toggle('on', PS.shuffle); renderPlayer(); if (PS.shuffle && tracks.length) playQueue(tracks, Math.floor(Math.random() * tracks.length), L.title, key); };
-  bindRows($('#lt'), tracks, L.title, key, { plId: L.plId, radio: key.startsWith('chart:') });
+  bindRows($('#lt'), tracks, L.title, key, { plId: L.plId });
   const imp = $('#imp'); if (imp) imp.onchange = e => importFiles(e.target.files);
   const da = $('#dlAll'); if (da) da.onclick = downloadHistory;
   const pd = $('#plDel'); if (pd) pd.onclick = () => { if (confirm('Delete “' + L.title + '”?')) { PL[L.plId] = { name: L.title, ids: [], at: Date.now(), del: true }; store.set('pl', PL); scheduleSync(); go('library'); } };
-  const rr = $('#reroll'); if (rr) rr.onclick = () => { if (key.startsWith('radio:')) { store.del('mix:' + key.slice(6)); viewList(key); } else { HOME = null; store.del('home'); go('home'); toast('Rebuilding your mixes…'); } };
 }
 function renderView() {
   const r = route();
-  $$('#tabs a').forEach(a => a.classList.toggle('on', a.dataset.tab === (r.name === 'list' ? (/^(liked|dl|recent|pl:)/.test(r.arg) ? 'library' : 'home') : r.name)));
+  $$('#tabs a').forEach(a => a.classList.toggle('on', a.dataset.tab === (r.name === 'list' || r.name === 'library' ? 'library' : 'search')));
   V.onclick = null; scrollTo(0, 0);
-  if (r.name === 'search') viewSearch(r.arg);
-  else if (r.name === 'library') viewLibrary();
+  if (r.name === 'library') viewLibrary();
   else if (r.name === 'list' && r.arg) viewList(r.arg);
-  else viewHome();
+  else viewSearch(r.name === 'search' ? r.arg : '');
 }
 
 /* ───────────────────────── wiring ───────────────────────── */
-$('#tabs').innerHTML = `<a href="#home" data-tab="home">${ic('home')}Home</a><a href="#search" data-tab="search">${ic('search')}Search</a><a href="#library" data-tab="library">${ic('lib')}Your Library</a>`;
+$('#tabs').innerHTML = `<a href="#search" data-tab="search">${ic('search')}Search</a><a href="#library" data-tab="library">${ic('lib')}Your Library</a>`;
 $('#npClose').innerHTML = ic('down'); $('#npMore').innerHTML = ic('more');
 $('#prev').innerHTML = ic('prev'); $('#next').innerHTML = ic('next'); $('#shuf').innerHTML = ic('shuffle'); $('#rep').innerHTML = ic('repeat');
-$('#npRadio').innerHTML = ic('radio'); $('#npShare').innerHTML = ic('share'); $('#npQueue').innerHTML = ic('queue'); $('#npDl').innerHTML = ic('dl');
+$('#npShare').innerHTML = ic('share'); $('#npQueue').innerHTML = ic('queue'); $('#npDl').innerHTML = ic('dl');
 $('#mini').onclick = e => { if (e.target.closest('#miniPP')) { toggle(); return; } if (e.target.closest('#miniLike')) { toggleLike(cur()); return; } openNP(); };
 $('#npClose').onclick = () => closeNP();
 $('#npMore').onclick = () => cur() && trackMenu(cur());
@@ -1377,10 +949,8 @@ $('#shuf').onclick = () => {
 $('#rep').onclick = () => { PS.repeat = (PS.repeat + 1) % 3; renderPlayer(); toast(['Repeat off', 'Repeat all', 'Repeat one'][PS.repeat], 1200); };
 $('#npLike').onclick = () => toggleLike(cur());
 $('#npDl').onclick = () => { const t = cur(); if (!t) return; if (String(t.id).startsWith('local:')) { toast('Already on your device'); return; } if (DLX[t.id]) { const sh = sheet(`<div class="grab"></div><h3>Downloaded</h3><button class="mi" data-k="rm">${ic('trash')}Remove download</button>`); sh.onclick = e => { if (e.target.closest('[data-k]')) { closeSheet(); removeLocal(t.id); } }; return; } download(t, 'audio'); };
-$('#npRadio').onclick = () => { const t = cur(); if (t) { closeNP(); setTimeout(() => go('list/radio:' + t.id), 50); } };
 $('#npShare').onclick = () => cur() && shareTrack(cur());
 $('#npQueue').onclick = openQueue;
-$$('#npMode button').forEach(b => b.onclick = () => { setMode(b.dataset.mode); const t = cur(); if (t && DLX[t.id] && PS.src === 'local') { const want = b.dataset.mode === 'video' ? 'video' : 'audio'; if (DLX[t.id][want]) { const pos = curTime(); loadCur(true).then(() => setTimeout(() => seekTo(pos), 300)); } } });
 const seek = $('#seek');
 seek.addEventListener('input', () => { seeking = true; const d = curDur(); $('#tCur').textContent = fmt(seek.value / 1000 * d); seek.style.setProperty('--p', seek.value / 10 + '%'); });
 seek.addEventListener('change', () => { seekTo(seek.value / 1000 * curDur()); seeking = false; });
@@ -1394,7 +964,7 @@ pruneCache();
   const m = location.hash.match(/^#restore=(.+)$/);
   if (m) {
     try { const k = JSON.parse(decodeURIComponent(escape(atob(decodeURIComponent(m[1]))))); for (const f of ['ghToken', 'country']) if (k[f]) S[f] = k[f]; saveS(); setTimeout(() => toast('Your keys are restored'), 300); } catch {}
-    history.replaceState(null, '', location.pathname + '#home');
+    history.replaceState(null, '', location.pathname + '#search');
   }
 })();
 idb.kvGet('settings').then(saved => {
