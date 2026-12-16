@@ -93,7 +93,8 @@ function parseTitle(raw, ch) {
   s = s.replace(/^(lyrical|full (video|song|audio)|official|audio|video)\s*:\s*/i, '').replace(/\s*\b(full (video |audio )?song|full (video|audio)|(video|audio) song|with lyrics|lyrical|[48]k|hd)\b/gi, '').trim() || s;
   let title = s;
   const parts = s.split(/\s+[-–—~]\s+/);
-  if (parts.length >= 2) {
+  if (parts.length >= 2 && /^(t-?series|sony ?music|zee music|yrf|saregama|tips|aditya music|lahari|think music|speed records|eros|times music|shemaroo|venus|rajshri|ultra)/i.test(ch || '')) title = parts[0]; // labels put the song first
+  else if (parts.length >= 2) {
     const a = parts[0].trim(), b = parts.slice(1).join(' - ').trim();
     const na = norm(a), nb = norm(b), nc = norm(artist);
     if (nb && nc && (nb === nc || nc.includes(nb) || nb.includes(nc)) && !(na && nc.includes(na))) { title = a; artist = b; }
