@@ -5,7 +5,7 @@ Runs in the background on the laptop (starts with Windows) and:
   1. Keeps the shared copy of your playlists (~/.echo/state.json).
   2. Downloads the songs you tap Download on, and only those, as MP3 into Music/Echo.
   3. Syncs with your phone. Both hold one random pairing key (the phone gets it once,
-     by opening the link in the QR code). Messages travel through a public MQTT relay,
+     by typing the short code shown in Echo's settings on the laptop). Messages travel through a public MQTT relay,
      encrypted with that key (AES-256-GCM), so the relay only ever sees noise.
   4. Sends songs straight to the phone over an encrypted WebRTC connection,
      device to device. Music never passes through the relay or any server.
@@ -215,7 +215,7 @@ class Handler(echo_dl.Handler):
             except Exception as e:
                 return self._json(502, {'error': str(e)[:160]})
         if path == '/pair':
-            return self._json(200, {'pair': self.st.cfg['pair']})
+            return self._json(200, {'code': PAIRING.code()})
         return super().do_GET()
 
     def page(self, name, kind):
@@ -253,10 +253,10 @@ class Handler(echo_dl.Handler):
 class Link:
     """Encrypted request/reply over MQTT relays, and songs over WebRTC."""
 
-    def __init__(self, st, loop):
+    def __init__(self, st, loop, raw=None):
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-        raw = base64.urlsafe_b64decode(st.cfg['pair'] + '=')
-        self.st, self.loop = st, loop
+        raw = raw or unb64(st.cfg['pair'])
+        self.st, self.loop, self.clients = st, loop, []
         self.topic = 'echo/' + hashlib.sha256(b'topic' + raw).hexdigest()[:40]
         self.aes = AESGCM(hashlib.sha256(b'key' + raw).digest())
         self.parts, self.pcs = {}, set()
@@ -282,6 +282,12 @@ class Link:
             c.on_message = lambda c, u, m: self.loop.call_soon_threadsafe(self.message, c, m.payload)
             c.connect_async(host, port, 45)
             c.loop_start()
+            self.clients.append(c)
+
+    def stop(self):
+        for c in self.clients:
+            c.disconnect()
+            c.loop_stop()
 
     def message(self, client, payload):
         try:
@@ -300,17 +306,20 @@ class Link:
             msg = json.loads(gzip.decompress(b''.join(got[k] for k in range(n))))
             self.loop.create_task(self.answer(client, dev, rid, hdr.get('op'), msg))
 
+    async def handle(self, op, msg):
+        if op == 'get':
+            return await asyncio.to_thread(self.st.get)
+        if op == 'put':
+            return await asyncio.to_thread(self.st.put, msg)
+        if op == 'search':
+            return await asyncio.to_thread(search, msg.get('q', ''))
+        if op == 'offer':
+            return await self.offer(msg)
+
     async def answer(self, client, dev, rid, op, msg):
         try:
-            if op == 'get':
-                out = await asyncio.to_thread(self.st.get)
-            elif op == 'put':
-                out = await asyncio.to_thread(self.st.put, msg)
-            elif op == 'search':
-                out = await asyncio.to_thread(search, msg.get('q', ''))
-            elif op == 'offer':
-                out = await self.offer(msg)
-            else:
+            out = await self.handle(op, msg)
+            if out is None:
                 return
         except Exception as e:
             log('request', op, 'failed:', str(e)[:160])
@@ -367,12 +376,80 @@ class Link:
                 log('sending failed:', str(e)[:160])
 
 
+def b64(raw):
+    return base64.urlsafe_b64encode(raw).decode().rstrip('=')
+
+
+def unb64(s):
+    return base64.urlsafe_b64decode(s + '=' * (-len(s) % 4))
+
+
+class PairLink(Link):
+    """Listens under a short code and can do one thing: hand the pairing key to one phone."""
+
+    def __init__(self, st, loop, code):
+        self.raw = hashlib.pbkdf2_hmac('sha256', code.encode(), b'echo-pair-v1', 600_000)
+        super().__init__(st, loop, self.raw)
+        self.phone = None
+
+    async def handle(self, op, msg):
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        if op != 'pair':
+            return None
+        if self.phone not in (None, msg['pub']):    # the same phone may ask again through the other relay
+            return {'error': 'used'}
+        theirs = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), unb64(msg['pub']))
+        self.phone = msg['pub']
+        mine = ec.generate_private_key(ec.SECP256R1())
+        key = hashlib.sha256(b'pair' + mine.exchange(ec.ECDH(), theirs) + self.raw).digest()
+        iv = secrets.token_bytes(12)
+        log('a phone connected with the code')
+        return {'pub': b64(mine.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)),
+                'box': b64(iv + AESGCM(key).encrypt(iv, self.st.cfg['pair'].encode(), None))}
+
+
+class Pairing:
+    """The code on the laptop's screen: 8 characters, one phone, 10 minutes."""
+    CHARS = '23456789ABCDEFGHJKMNPQRSTUVWXYZ'       # none that look alike
+
+    def __init__(self, st, loop):
+        self.st, self.loop, self.lock = st, loop, threading.Lock()
+        self.now = self.link = None
+        self.until = 0
+
+    def code(self):
+        with self.lock:
+            if not self.link or self.link.phone or time.time() > self.until - 120:
+                if self.link:
+                    self.link.stop()
+                self.now = ''.join(secrets.choice(self.CHARS) for _ in range(8))
+                self.link, self.until = PairLink(self.st, self.loop, self.now), time.time() + 600
+                self.link.start()
+                t = threading.Timer(600, self.expire, [self.link])
+                t.daemon = True
+                t.start()
+            return self.now
+
+    def expire(self, link):
+        with self.lock:
+            if self.link is link:
+                self.link = None
+                link.stop()
+
+
+PAIRING = None
+
+
 async def main():
+    global PAIRING
     try:
         server = ThreadingHTTPServer(('127.0.0.1', PORT), Handler)
     except OSError:
         return                               # already running
     st = Handler.st = State()
+    PAIRING = Pairing(st, asyncio.get_running_loop())
     log('Echo laptop service started; music folder:', MUSIC)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     if not os.environ.get('ECHO_NO_DOWNLOADS'):

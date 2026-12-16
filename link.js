@@ -1,6 +1,6 @@
 /* Echo — the phone's line to the laptop. No accounts, no tokens.
-   Both devices share one random pairing key. Small messages (likes, playlists,
-   history) go through a public MQTT relay, encrypted with AES-256-GCM, so the
+   Both devices share one random pairing key. Small messages (playlists,
+   searches) go through a public MQTT relay, encrypted with AES-256-GCM, so the
    relay can't read them. Songs come straight from the laptop over WebRTC.
    The laptop's half is echo_laptop.py. */
 'use strict';
@@ -75,10 +75,26 @@ const Link = (() => {
       try {
         const r = await relay(url), answer = new Promise((res, rej) => { wait.set(id, { parts: {}, done: res }); setTimeout(() => { wait.delete(id); rej(new Error('laptop not reachable')); }, ms); });
         for (let i = 0; i < n; i++) r.publish(keys.topic + '/l', await seal({ id, from: dev, op, i, n }, z.slice(i * PART, (i + 1) * PART)));
-        const a = await answer; if (a.error) throw new Error(a.error); return a;
-      } catch (e) { err = e; }
+        const a = await answer; if (a.error) throw Object.assign(new Error(a.error), { final: true }); return a;
+      } catch (e) { err = e; if (e.final) break; }
     }
     throw err;
+  }
+
+  /* First connection: the phone knows only the short code on the laptop's screen. Both sides
+     stretch it into a temporary key, and the real key is sent inside a one-time key exchange,
+     so a recording of the messages is useless even to someone who later learns the code. */
+  async function pair(code) {
+    const u64 = a => btoa(String.fromCharCode(...a)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    const raw = new Uint8Array(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: te.encode('echo-pair-v1'), iterations: 600000 }, await crypto.subtle.importKey('raw', te.encode(code), 'PBKDF2', false, ['deriveBits']), 256));
+    const me = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+    use(u64(raw));
+    try {
+      const a = await ask('pair', { pub: u64(new Uint8Array(await crypto.subtle.exportKey('raw', me.publicKey))) }, 8000);
+      const shared = new Uint8Array(await crypto.subtle.deriveBits({ name: 'ECDH', public: await crypto.subtle.importKey('raw', b64(a.pub), { name: 'ECDH', namedCurve: 'P-256' }, false, []) }, me.privateKey, 256));
+      const k = await crypto.subtle.importKey('raw', await sha('pair', join([shared, raw])), 'AES-GCM', false, ['decrypt']), box = b64(a.box);
+      return td.decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: box.slice(0, 12) }, k, box.slice(12)));
+    } finally { use(null); }
   }
 
   /* Direct connection for songs. */
@@ -117,5 +133,5 @@ const Link = (() => {
     });
     line = run.catch(() => {}); return run;
   }
-  return { use, ask, song, close, get paired() { return !!secret; } };
+  return { use, ask, pair, song, close, get paired() { return !!secret; } };
 })();

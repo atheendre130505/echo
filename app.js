@@ -123,11 +123,45 @@ const primaryArtist = a => String(a || '').split(/\s*(?:,|&|\bx\b|\bfeat\.?|\bft
 
 
 /* ───────────────────────── YouTube players ───────────────────────── */
-let yt = null, ytReady = false;
-window.onYouTubeIframeAPIReady = () => {
-  const pv = { playsinline: 1, controls: 0, rel: 0, iv_load_policy: 3, fs: 0, disablekb: 1, modestbranding: 1, origin: location.origin };
-  yt = new YT.Player('yt', { width: '100%', height: '100%', playerVars: pv, events: { onReady: () => { ytReady = true; }, onStateChange: onYTState, onError: onYTError } });
-};
+/* The player page comes from youtube-nocookie.com and is driven with messages, so no
+   script from youtube.com is needed. One frame is kept for all songs. */
+const YTC = 'https://www.youtube-nocookie.com';
+const yt = (() => {
+  let f = null, ready = false, info = {}, at = 0, last = null, hello = 0;
+  const post = o => { try { f.contentWindow.postMessage(JSON.stringify(Object.assign({ id: 'echo', channel: 'widget' }, o)), YTC); } catch {} };
+  const cmd = (func, ...args) => post({ event: 'command', func, args });
+  const fresh = () => { info = { playerState: -1, currentTime: 0, duration: 0 }; at = Date.now(); };
+  const state = n => { if (n === last) return; last = n; onYTState({ data: n }); };
+  function mount(id, auto) {
+    clearInterval(hello); ready = false; last = null;
+    f = document.createElement('iframe'); f.allow = 'autoplay; encrypted-media; picture-in-picture'; f.referrerPolicy = 'strict-origin-when-cross-origin'; f.title = 'Player';
+    f.src = `${YTC}/embed/${id}?` + new URLSearchParams({ enablejsapi: 1, autoplay: auto ? 1 : 0, playsinline: 1, controls: 0, rel: 0, iv_load_policy: 3, fs: 0, disablekb: 1, origin: location.origin });
+    $('#yt').replaceChildren(f);
+    hello = setInterval(() => post({ event: 'listening' }), 250); // until it answers
+  }
+  window.addEventListener('message', e => {
+    if (e.origin !== YTC || !f || e.source !== f.contentWindow) return;
+    let m; try { m = typeof e.data === 'string' ? JSON.parse(e.data) : e.data; } catch { return; }
+    if (!ready) { ready = true; clearInterval(hello); for (const n of ['onStateChange', 'onError']) cmd('addEventListener', n); }
+    if (m.event === 'onError') onYTError({ data: +m.info });
+    else if (m.event === 'onStateChange') { info.playerState = +m.info; state(+m.info); }
+    else if ((m.event === 'infoDelivery' || m.event === 'initialDelivery') && m.info) {
+      const { playerState, currentTime, duration } = m.info;
+      if (currentTime != null) { info.currentTime = currentTime; at = Date.now(); }
+      if (duration) info.duration = duration;
+      if (playerState != null) { info.playerState = playerState; state(playerState); }
+    }
+  });
+  return {
+    get ready() { return ready; },
+    load(id, auto) { fresh(); if (ready) cmd(auto ? 'loadVideoById' : 'cueVideoById', id); else mount(id, auto); },
+    playVideo: () => cmd('playVideo'), pauseVideo: () => cmd('pauseVideo'), mute: () => cmd('mute'),
+    seekTo(t) { info.currentTime = t; at = Date.now(); cmd('seekTo', t, true); },
+    getPlayerState: () => info.playerState,
+    getDuration: () => info.duration || 0,
+    getCurrentTime: () => Math.min((info.currentTime || 0) + (info.playerState === 1 ? Math.min(Date.now() - at, 1500) / 1000 : 0), info.duration || 1e9),
+  };
+})();
 /* YouTube search, no key. The laptop answers fastest (yt-dlp); without it, the free
    Jina reader renders youtube.com/results and returns it as text. */
 const parseDur = s => s ? String(s).split(':').reduce((a, b) => a * 60 + +b, 0) : 0;
@@ -167,8 +201,8 @@ async function ytSearch(q) {
 const lv = $('#lv');
 const PS = { q: [], i: -1, ctx: '', ctxKey: '', src: null, playing: false, shuffle: false, repeat: 0, logged: false, startT: 0, orig: null, url: null };
 const cur = () => PS.q[PS.i] || null;
-function curTime() { if (PS.src === 'local') return lv.currentTime || 0; try { return yt && yt.getCurrentTime ? yt.getCurrentTime() || 0 : 0; } catch { return 0; } }
-function curDur() { if (PS.src === 'local') return isFinite(lv.duration) ? lv.duration : 0; try { return yt && yt.getDuration ? yt.getDuration() || 0 : 0; } catch { return 0; } }
+function curTime() { if (PS.src === 'local') return lv.currentTime || 0; return yt.getCurrentTime(); }
+function curDur() { if (PS.src === 'local') return isFinite(lv.duration) ? lv.duration : 0; return yt.getDuration(); }
 function playQueue(tracks, i = 0, ctx = '', ctxKey = '') {
   PS.q = tracks.filter(Boolean).slice(); PS.i = Math.max(0, Math.min(i, PS.q.length - 1)); PS.ctx = ctx; PS.ctxKey = ctxKey; PS.orig = null;
   if (PS.shuffle) { const c = PS.q.splice(PS.i, 1)[0]; shuffleArr(PS.q); PS.q.unshift(c); PS.i = 0; }
@@ -178,7 +212,7 @@ function shuffleArr(a) { for (let i = a.length - 1; i > 0; i--) { const j = Math
 function dropCur(msg) { // this song can't be played: say so, carry on with your queue if there is one
   toast(msg, 4500); PS.q.splice(PS.i, 1);
   if (PS.i < PS.q.length) { loadCur(); return; }
-  PS.i = PS.q.length - 1; pause(); renderPlayer(); renderPP();
+  PS.i = PS.q.length - 1; pause(); PS.src = null; PS.playing = false; $('#tapHint').hidden = true; setMode('audio'); renderPlayer(); renderPP(); if (cur()) loadLyrics(cur());
 }
 async function loadCur(autoplay = true) {
   const t = cur(); if (!t) return;
@@ -187,16 +221,17 @@ async function loadCur(autoplay = true) {
   const localKey = await pickLocal(t);
   if (PS.url) { URL.revokeObjectURL(PS.url); PS.url = null; }
   if (localKey) {
-    try { yt && yt.pauseVideo && yt.pauseVideo(); } catch {}
+    yt.pauseVideo();
     const rec = await idb.get(localKey);
     if (rec) { PS.src = 'local'; PS.url = URL.createObjectURL(rec.blob); lv.src = PS.url; if (autoplay) lv.play().catch(() => toast('Tap play to start')); }
   } else if (String(t.id).startsWith('local:')) { toast('That local file is no longer on this device'); return; }
   else {
     lv.pause(); lv.removeAttribute('src'); lv.load();
     PS.src = 'yt';
-    try { await waitFor(() => ytReady, 15000); } catch { toast('YouTube player failed to load — check your connection'); return; }
-    if (autoplay) yt.loadVideoById(t.id); else yt.cueVideoById(t.id);
-    if (autoplay) setTimeout(() => { if (cur() === t && PS.src === 'yt') { let st; try { st = yt.getPlayerState(); } catch {} if (st !== 1 && st !== 3) { $('#tapHint').hidden = false; if (!$('#np').classList.contains('open')) openNP(); setMode('video', true); } } }, 3500);
+    yt.load(t.id, autoplay);
+    const n = PS.loads = (PS.loads || 0) + 1, mine = () => n === PS.loads && cur() === t && PS.src === 'yt';
+    waitFor(() => yt.ready, 15000).then(() => autoplay && setTimeout(() => { const st = yt.getPlayerState(); if (mine() && st !== 1 && st !== 3) { $('#tapHint').hidden = false; if (!$('#np').classList.contains('open')) openNP(); setMode('video', true); } }, 3500),
+      () => mine() && toast("YouTube didn't answer. Check your connection, or turn Brave Shields off for Echo", 6000));
   }
   renderPlayer(); loadLyrics(t); setMediaSession(t);
 }
@@ -214,10 +249,10 @@ function next(user = true) {
   else if (user) toast('That was the last song in your queue', 1600);
 }
 function prev() { if (curTime() > 3 || PS.i === 0) seekTo(0); else { PS.i--; loadCur(); } }
-function play() { if (PS.src === 'local') lv.play().catch(() => {}); else try { yt.playVideo(); } catch {} }
-function pause() { if (PS.src === 'local') lv.pause(); else try { yt.pauseVideo(); } catch {} }
+function play() { if (!PS.src) { if (cur()) loadCur(); } else if (PS.src === 'local') lv.play().catch(() => {}); else yt.playVideo(); }
+function pause() { if (PS.src === 'local') lv.pause(); else yt.pauseVideo(); }
 function toggle() { if (!cur()) return; PS.playing ? pause() : play(); }
-function seekTo(s) { if (PS.src === 'local') lv.currentTime = s; else try { yt.seekTo(s, true); } catch {} }
+function seekTo(s) { if (PS.src === 'local') lv.currentTime = s; else yt.seekTo(s); }
 function onYTState(e) {
   if (PS.src !== 'yt') return;
   if (e.data === 1) {
@@ -256,7 +291,7 @@ setInterval(() => {
     syncLyrics(c);
 
     if ('mediaSession' in navigator && d && PS.playing) try { navigator.mediaSession.setPositionState({ duration: d, position: Math.min(c, d), playbackRate: 1 }); } catch {}
-    if (PS.src === 'yt' && ytReady) { try { const st = yt.getPlayerState(); const pl = st === 1 || st === 3; if (pl !== PS.playing) { PS.playing = pl; renderPP(); } } catch {} }
+    if (PS.src === 'yt' && yt.ready) { const st = yt.getPlayerState(), pl = st === 1 || st === 3; if (pl !== PS.playing) { PS.playing = pl; renderPP(); } }
   }
 }, 400);
 
@@ -345,8 +380,8 @@ function syncLyrics(t, force) {
 /* ───────────────────────── sync: phone ⇄ laptop ─────────────────────────
    No account and no token. The laptop service (echo_laptop.py) keeps the shared
    copy of playlists and the list of songs to download. Echo in the laptop's own browser talks to
-   it directly; the phone is paired once by opening a link (the QR code in the
-   laptop's settings) and then uses link.js. The pairing key stays in the page's
+   it directly; the phone is paired once by typing a short code shown in the
+   laptop's settings, and then uses link.js. The pairing key stays in the page's
    address after the #, which is never sent to any server, so a home-screen icon
    or bookmark keeps working even if the browser wipes Echo's saved data. */
 const DLW = store.get('dlw', {});                     // songs you asked to download: id -> [1 wanted / 0 removed, time]
@@ -357,7 +392,7 @@ const ONLAP_PAGE = location.port === '8977';
 let ONLAP = ONLAP_PAGE;                                    // this browser runs on the laptop itself
 let syncT = null, syncing = null;
 const KEY = /~([\w-]{43})$/;
-(() => { const m = location.hash.match(KEY) || location.hash.match(/^#pair=([\w-]{43})$/); if (m && m[1] !== PAIR) { PAIR = m[1]; store.set('pair', PAIR); LAP = { name: '', files: [] }; } if (/^#pair=/.test(location.hash)) history.replaceState(null, '', '#library'); })();
+(() => { const m = location.hash.match(KEY); if (m && m[1] !== PAIR) { PAIR = m[1]; store.set('pair', PAIR); LAP = { name: '', files: [] }; } })();
 function keepKey() { // the key stays in the address, and in the icon made by "Add to Home screen"
   if (!PAIR) return;
   Link.use(PAIR);
@@ -481,14 +516,22 @@ async function runDl() {
   } finally { dlQ.length = 0; dlBusy = false; if (got) { toast(got === 1 ? 'Downloaded. Plays offline now' : got + ' songs downloaded. They play offline now'); if (route().name === 'list') renderView(); } }
 }
 function connectHelp() {
-  sheet(`<div class="grab"></div><h3>Connect to your laptop</h3><p class="muted small">Your laptop does the downloading and keeps your playlists in sync. Connect once, no account needed:</p>
-    <ol class="steps"><li>On the laptop, open Echo with the <b>Echo</b> icon on the desktop and go to <b>Settings</b>. A QR code is shown.</li><li>Scan it with this phone's camera and open the link in Brave.</li><li>In Brave's menu tap <b>Add to Home screen</b>, and use that icon from then on.</li></ol>`);
+  const s = sheet(`<div class="grab"></div><h3>Connect to your laptop</h3>
+    <p class="muted small">On the laptop, open the <b>Echo</b> icon on the desktop and tap ⚙. Type the code you see there:</p>
+    <form id="cf"><input class="code" id="cc" maxlength="9" placeholder="ABCD 2345" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Code from your laptop"><div class="bar"><button class="btn acc" id="cb">Connect</button></div></form><p class="help" id="ce" role="status"></p>`);
+  $('#cf', s).onsubmit = async e => {
+    e.preventDefault(); const b = $('#cb', s), msg = $('#ce', s), code = $('#cc', s).value.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (code.length !== 8) { msg.textContent = 'The code has 8 letters and numbers.'; return; }
+    b.disabled = true; msg.textContent = 'Connecting…';
+    try { PAIR = await Link.pair(code); }
+    catch (x) { b.disabled = false; msg.textContent = x.message === 'used' ? 'That code was already used. Reopen ⚙ on the laptop for a new one.' : 'No answer. Check the code, that the laptop is on, and that it shows this code right now.'; return; }
+    store.set('pair', PAIR); LAP = { name: '', files: [], failed: [] }; keepKey(); await syncNow(); renderView();
+    sheet(`<div class="grab"></div><h3>✓ Connected</h3><p class="muted">In Brave's menu, tap <b>Add to Home screen</b> and open Echo from that icon. It stays connected even if Brave clears its data.</p>`);
+  };
 }
 async function showPairing(box) {
-  const { pair } = await (await fetch(HELPER + '/pair')).json(), url = 'https://atheendre130505.github.io/echo/#pair=' + pair;
-  if (!window.qrcode) await new Promise((ok, no) => { const sc = document.createElement('script'); sc.src = 'https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js'; sc.onload = ok; sc.onerror = no; document.head.append(sc); });
-  const q = window.qrcode(0, 'M'); q.addData(url); q.make();
-  box.innerHTML = `<div class="qr">${q.createSvgTag({ cellSize: 4, margin: 8, scalable: true })}</div><ol class="steps"><li>Scan this with your phone's camera and open the link in <b>Brave</b>.</li><li>In Brave's menu tap <b>Add to Home screen</b> and use that icon from then on.</li></ol><p class="help">That's all: no account, no password. Anyone who scans this code can see your Echo library, so only show it to your own phone.</p>`;
+  const { code } = await (await fetch(HELPER + '/pair')).json();
+  box.innerHTML = `<div class="code">${esc(code.slice(0, 4))} ${esc(code.slice(4))}</div><p class="help">To connect your phone, open Echo on it, go to ⚙ → <b>Connect</b> and type this code. It works once, for 10 minutes.</p>`;
 }
 async function saveLocal(t, kind, blob) {
   try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch {}
@@ -570,10 +613,10 @@ function openSettings() {
     <p class="help" style="margin-top:18px">Your playlists and music stay on your own devices. Echo is not affiliated with YouTube or Spotify.</p>`);
   const status = () => { const st = $('#lapSt'), last = store.get('lastSync'), err = store.get('syncErr'), ce = store.get('copyErr'); if (!st) return;
     const left = missing().length;
-    st.innerHTML = ONLAP ? `✓ This is your laptop. Downloads are saved to Music/Echo.` : !PAIR ? 'Not connected. <a href="#" id="howC">How to connect</a> (once, no account)'
+    st.innerHTML = ONLAP ? `✓ This is your laptop. Downloads are saved to Music/Echo.` : !PAIR ? 'Not connected. <button class="btn acc" id="howC">Connect</button>'
       : (err ? `Laptop not reachable right now (${esc(err)}). ` : '✓ Connected. ') + (last ? 'Last synced ' + new Date(last).toLocaleString() + '. ' : '') + (left ? left + (left === 1 ? ' song' : ' songs') + ' still downloading' + (ce ? ' (' + esc(ce) + ')' : '') + '.' : 'All your downloads are on this phone.');
     const h = $('#howC'); if (h) h.onclick = e => { e.preventDefault(); connectHelp(); }; };
-  status(); onLaptop().then(ok => { ONLAP = ok; status(); const b = $('#pairBox'); if (ok && b) showPairing(b).catch(() => { b.innerHTML = '<p class="help">Couldn’t load the QR code. Check your connection.</p>'; }); else if (PAIR) syncNow().then(status); });
+  status(); onLaptop().then(ok => { ONLAP = ok; status(); const b = $('#pairBox'); if (ok && b) showPairing(b).catch(() => { b.innerHTML = '<p class="help">Couldn’t get a code. Restart the laptop and try again.</p>'; }); else if (PAIR) syncNow().then(status); });
   $('#sSave', s).onclick = () => {
     S.wifiOnly = $('#sWifi').checked;
     S.preferLocal = $('#sLoc').checked; saveS(); closeSheet(); toast('Saved'); renderView();

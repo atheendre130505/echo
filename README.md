@@ -23,7 +23,7 @@ When you change a file later, increase the `?v=2` in `index.html` so phones load
 
 ## Phone + laptop: sync and offline songs
 
-**Connect once, nothing to type.** On the laptop, open Echo at **http://127.0.0.1:8977** (the Echo icon on the desktop) → ⚙ Settings. The laptop uses that address instead of the public site because browsers don't let a public site talk to programs on the same computer. Scan the QR code with the phone's camera, open the link in Brave, then use Brave's menu → **Add to Home screen**. Always open Echo from that icon.
+**Connect once with a short code.** On the laptop, open Echo at **http://127.0.0.1:8977** (the Echo icon on the desktop) → ⚙ Settings. The laptop uses that address instead of the public site because browsers don't let a public site talk to programs on the same computer. It shows an 8-character code. On the phone, open Echo → ⚙ → **Connect** and type it, then use Brave's menu → **Add to Home screen**. Always open Echo from that icon.
 
 - **Sync:** your playlists are the same on both devices, usually within seconds.
 - **Downloads:** when you tap Download, the laptop fetches the song as MP3 into **Music/Echo** and the phone copies it into Echo, so it plays without internet and with the screen locked.
@@ -31,7 +31,7 @@ When you change a file later, increase the `?v=2` in `index.html` so phones load
 
 The laptop has to be on for new songs and sync. Copying songs needs both on the same Wi-Fi in most homes; playlists sync from anywhere.
 
-**How it works.** Both devices hold one random key, made on the laptop and carried in the QR code. It sits after the `#` in the address, which browsers never send to a server. Playlists go through a free public message relay (EMQX, with HiveMQ as backup), encrypted with that key (AES-256-GCM), so the relay can't read them. Songs go straight from laptop to phone over an encrypted WebRTC connection and never through a server. The code is in [`link.js`](link.js) and [`echo_laptop.py`](echo_laptop.py). Anyone with the QR code or that address can open your library, so don't share them.
+**How it works.** Both devices hold one random key, made on the laptop. The phone receives it once, encrypted, after you type the code (PBKDF2 plus a one-time ECDH exchange; each code works for one phone and 10 minutes). It is then kept after the `#` in the address, which browsers never send to a server. Playlists go through a free public message relay (EMQX, with HiveMQ as backup), encrypted with that key (AES-256-GCM), so the relay can't read them. Songs go straight from laptop to phone over an encrypted WebRTC connection and never through a server. The code is in [`link.js`](link.js) and [`echo_laptop.py`](echo_laptop.py). Anyone with that address can open your library, so don't share them.
 
 **Laptop setup** (already done on this laptop): `pip install yt-dlp aiortc cryptography paho-mqtt`, install ffmpeg, copy `echo_dl.py` and `echo_laptop.py` into `~/.echo/`, and run `echo_laptop.py` at login. The log is `~/.echo/laptop.log`.
 

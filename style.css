@@ -235,8 +235,7 @@ h3.sh{font-size:20px;margin:26px 0 12px;letter-spacing:-.2px}
   .sheet{max-width:560px;border-radius:14px;bottom:24px}
   #toast{bottom:120px}
 }
-.qr{width:220px;margin:14px auto;background:#fff;border-radius:10px;padding:6px}
-.qr svg{width:100%;height:auto;display:block}
+.code{display:block;width:100%;box-sizing:border-box;margin:14px 0;padding:14px;text-align:center;font:700 30px/1.2 ui-monospace,Consolas,monospace;letter-spacing:.12em;text-transform:uppercase;color:var(--tx);background:#0003;border:1px solid #fff3;border-radius:10px}
 /* no thumbnails: title, maker, length */
 .row{min-height:56px}
 .row.pick{align-items:center;padding:10px 0;border-bottom:1px solid #ffffff12}
