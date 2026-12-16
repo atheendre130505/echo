@@ -2,8 +2,8 @@
 """Echo laptop service. No accounts, no tokens.
 
 Runs in the background on the laptop (starts with Windows) and:
-  1. Keeps the shared copy of your likes, playlists and history (~/.echo/state.json).
-  2. Downloads every song you like, play or ask for as MP3 into Music/Echo (yt-dlp).
+  1. Keeps the shared copy of your playlists (~/.echo/state.json).
+  2. Downloads the songs you tap Download on, and only those, as MP3 into Music/Echo.
   3. Syncs with your phone. Both hold one random pairing key (the phone gets it once,
      by opening the link in the QR code). Messages travel through a public MQTT relay,
      encrypted with that key (AES-256-GCM), so the relay only ever sees noise.
@@ -24,8 +24,8 @@ import json
 import os
 import re
 import secrets
+import shutil
 import struct
-import subprocess
 import sys
 import threading
 import time
@@ -68,6 +68,27 @@ def write_json(path, obj):
     os.replace(tmp, path)          # never leaves a half-written file
 
 
+_fetch, _busy = echo_dl.download, threading.Lock()
+
+
+def fetch_whole(vid, kind, out):
+    """Download and convert in a side folder; the song shows up in `out` only when it is complete."""
+    with _busy:
+        have = echo_dl.existing(vid, out, kind)
+        if have:
+            return have, vid
+        side = HOME / 'part'
+        shutil.rmtree(side, ignore_errors=True)
+        path, title = _fetch(vid, kind, str(side))
+        done = os.path.join(out, os.path.basename(path))
+        shutil.move(path, done + '.part')        # may cross drives, so rename at the very end
+        os.replace(done + '.part', done)
+        return done, title
+
+
+echo_dl.download = fetch_whole
+
+
 # ---------- shared state ----------
 class State:
     def __init__(self):
@@ -81,22 +102,8 @@ class State:
             d = json.loads(STATE.read_text(encoding='utf-8'))
             self.rev, self.data = d['rev'], d['state']
         else:
-            self.rev, self.data = 1, self.import_old()
+            self.rev, self.data = 1, {'v': 3}
             self.save()
-
-    def import_old(self):
-        """Once: carry over likes, playlists and history from the old GitHub gist, if there was one."""
-        gid = self.cfg.get('gist')
-        if not gid:
-            return {'v': 2}
-        try:
-            r = subprocess.run(['gh', 'api', 'gists/' + gid], capture_output=True, text=True, encoding='utf-8', timeout=60, creationflags=0x08000000 if os.name == 'nt' else 0)
-            old = json.loads(json.loads(r.stdout)['files']['echo-sync.json']['content'])
-            log('imported', len(old.get('likes') or {}), 'likes and', len(old.get('ev') or []), 'plays from the old sync')
-            return {'v': 2, **{k: old[k] for k in ('likes', 'ev', 'pl', 'meta', 'recent', 'req') if old.get(k)}}
-        except Exception as e:
-            log('nothing imported from the old sync:', str(e)[:120])
-            return {'v': 2}
 
     def save(self):
         write_json(STATE, {'rev': self.rev, 'state': self.data})
@@ -109,13 +116,16 @@ class State:
 
     def get(self):
         with LOCK:
-            return {'rev': self.rev, 'state': self.data, 'files': self.files(), 'name': os.environ.get('COMPUTERNAME', 'laptop')}
+            return {'rev': self.rev, 'state': self.data, 'files': self.files(), 'failed': [i for i, f in self.cfg.get('fails', {}).items() if f[0] >= 3], 'name': os.environ.get('COMPUTERNAME', 'laptop')}
 
     def put(self, msg):
         """Devices merge on their side; a write based on an outdated copy is refused and retried."""
         with LOCK:
             if msg.get('base') != self.rev or not isinstance(msg.get('state'), dict):
                 return {'conflict': True, 'rev': self.rev}
+            for i, v in (msg['state'].get('dl') or {}).items():   # asked again: try again
+                if v[0] and v != (self.data.get('dl') or {}).get(i):
+                    self.cfg.get('fails', {}).pop(i, None)
             self.rev, self.data = self.rev + 1, msg['state']
             self.save()
         WAKE.set()
@@ -124,28 +134,17 @@ class State:
 
 # ---------- which songs to download ----------
 def wanted(d):
-    """Liked, in a playlist, asked for, finished, or played without skipping. Requests first, then newest."""
-    likes = {i for i, v in (d.get('likes') or {}).items() if v and v[0]}
-    lists = {i for p in (d.get('pl') or {}).values() if not p.get('del') for i in p.get('ids') or []}
-    req = {i for ids in (d.get('req') or {}).values() for i in ids}
-    last, order = {}, {}
-    for n, e in enumerate(d.get('ev') or []):
-        if e[2] == 'skip':
-            last[e[0]] = False
-        elif e[2] in ('play', 'done', 'pick'):
-            last[e[0]] = True
-        order[e[0]] = n
-    ids = likes | lists | req | {i for i, keep in last.items() if keep}
-    return sorted((i for i in ids if echo_dl.ID_RE.match(i or '')), key=lambda i: (i not in req, -order.get(i, 1e9)))
+    """Only songs you asked to download, newest request first."""
+    return sorted((i for i, v in (d.get('dl') or {}).items() if v and v[0] and echo_dl.ID_RE.match(i)), key=lambda i: -d['dl'][i][1])
 
 
 def download_loop(st):
-    fails = st.cfg.setdefault('fails', {})   # deleted/private videos: 3 tries, then once a week
+    fails = st.cfg.setdefault('fails', {})   # deleted or blocked videos: 3 tries, then the app is told
     while True:
         WAKE.clear()
         try:
             todo = [i for i in wanted(st.get()['state']) if not echo_dl.existing(i, str(MUSIC))
-                    and (fails.get(i, [0, 0])[0] < 3 or time.time() - fails[i][1] > 7 * 86400)]
+                    and fails.get(i, [0, 0])[0] < 3]
             if todo:
                 log(len(todo), 'songs to download')
             for i in todo[:10]:              # then look again, so new requests go first

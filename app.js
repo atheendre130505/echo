@@ -66,16 +66,14 @@ const P = {
 const ic = n => { const [k, d] = P[n]; return `<svg class="${k}" viewBox="0 0 24 24" aria-hidden="true"><path d="${d}"/></svg>`; };
 
 /* ───────────────────────── state ───────────────────────── */
-const S = Object.assign({ wifiOnly: true, preferLocal: true, autoDl: true, mode: 'audio' }, store.get('settings', {}));
-for (const k of ['cobaltUrl', 'cobaltKey', 'dlVia', 'geniusToken', 'ytKey', 'autoplay', 'ghToken']) delete S[k];
+const S = Object.assign({ wifiOnly: true, preferLocal: true, mode: 'audio' }, store.get('settings', {}));
+for (const k of ['cobaltUrl', 'cobaltKey', 'dlVia', 'geniusToken', 'ytKey', 'autoplay', 'ghToken', 'autoDl']) delete S[k];
 // Settings are written to localStorage AND IndexedDB, and the browser is asked to keep storage persistent.
 const saveS = () => { store.set('settings', S); try { idb.kvSet('settings', JSON.parse(JSON.stringify(S))).catch(() => {}); navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch {} };
 const META = store.get('meta', {});
 let metaT; const saveMeta = () => { clearTimeout(metaT); metaT = setTimeout(() => { const use = inUse(); store.set('meta', Object.fromEntries(Object.entries(META).filter(([id, t]) => t && use.has(id)))); }, 400); }; // search results you didn't play or save aren't kept
-const inUse = () => new Set([...LIKES, ...Object.keys(DLX), ...EV.map(e => e.i), ...Object.values(PL).flatMap(p => p.ids || []), ...store.get('recent', []), ...PS.q.map(t => t.id)]);
-const LIKES = store.get('likes', []);           // ordered ids, newest last
-const likeSet = new Set(LIKES);
-const EV = store.get('ev', []);                 // listening events
+const listed = () => new Set(Object.values(PL).flatMap(p => p.del ? [] : p.ids || []));
+const inUse = () => new Set([...Object.keys(DLX), ...listed(), ...PS.q.map(t => t.id)]);
 const PL = store.get('pl', {});                 // playlists
 const DLX = store.get('dlx', {});               // downloads index {id:{audio:size,video:size}}
 
@@ -121,18 +119,8 @@ async function meta(id) {
 }
 const metas = ids => pool(ids, 6, meta).then(a => a.filter(Boolean));
 const primaryArtist = a => String(a || '').split(/\s*(?:,|&|\bx\b|\bfeat\.?|\bft\.?|\bwith\b|\band\b)\s*/i)[0].trim();
-const akey = a => norm(primaryArtist(a)) || norm(a);
 
 
-/* ───────────────────────── listening history ─────────────────────────
-   Only used for "Recently played" and to decide which songs the laptop
-   should download. Nothing is ever recommended or queued from it. */
-function logEv(k, t) {
-  if (!t || String(t.id).startsWith('local:')) return;
-  EV.push({ i: t.id, a: akey(t.artist), k, t: Date.now() });
-  if (EV.length > 5000) EV.splice(0, EV.length - 5000);
-  store.set('ev', EV); scheduleSync(20000);
-}
 
 /* ───────────────────────── YouTube players ───────────────────────── */
 let yt = null, ytReady = false;
@@ -182,7 +170,6 @@ const cur = () => PS.q[PS.i] || null;
 function curTime() { if (PS.src === 'local') return lv.currentTime || 0; try { return yt && yt.getCurrentTime ? yt.getCurrentTime() || 0 : 0; } catch { return 0; } }
 function curDur() { if (PS.src === 'local') return isFinite(lv.duration) ? lv.duration : 0; try { return yt && yt.getDuration ? yt.getDuration() || 0 : 0; } catch { return 0; } }
 function playQueue(tracks, i = 0, ctx = '', ctxKey = '') {
-  noteSkip();
   PS.q = tracks.filter(Boolean).slice(); PS.i = Math.max(0, Math.min(i, PS.q.length - 1)); PS.ctx = ctx; PS.ctxKey = ctxKey; PS.orig = null;
   if (PS.shuffle) { const c = PS.q.splice(PS.i, 1)[0]; shuffleArr(PS.q); PS.q.unshift(c); PS.i = 0; }
   loadCur(true);
@@ -195,7 +182,7 @@ function dropCur(msg) { // this song can't be played: say so, carry on with your
 }
 async function loadCur(autoplay = true) {
   const t = cur(); if (!t) return;
-  PS.logged = false; PS.startT = Date.now(); PS.dlAsked = false; 
+  PS.logged = false; PS.startT = Date.now();
   $('#tapHint').hidden = true;
   const localKey = await pickLocal(t);
   if (PS.url) { URL.revokeObjectURL(PS.url); PS.url = null; }
@@ -219,15 +206,9 @@ async function pickLocal(t) {
   const want = d.audio ? 'audio' : 'video';
   return d[want] ? t.id + ':' + want : null;
 }
-function onStarted() {
-  const t = cur(); if (!t || PS.logged) return; PS.logged = true; logEv('play', t); bumpRecent(t.id);
-}
-// left within the first 30 seconds: not a song to keep, so it isn't downloaded
-function noteSkip() { const t = cur(); if (t && PS.logged && curTime() < 30 && curDur() > 45) logEv('skip', t); }
-function onEnded() { logEv('done', cur()); PS.logged = false; if (PS.repeat === 2) { seekTo(0); play(); return; } next(false); }
-// Plays what you queued (playlist, liked songs, "Add to queue") and then stops.
+function onEnded() { if (PS.repeat === 2) { seekTo(0); play(); return; } next(false); }
+// Plays what you queued (a playlist, or "Add to queue") and then stops.
 function next(user = true) {
-  if (user) noteSkip();
   if (PS.i < PS.q.length - 1) { PS.i++; loadCur(); }
   else if (PS.repeat === 1 && PS.q.length) { PS.i = 0; loadCur(); }
   else if (user) toast('That was the last song in your queue', 1600);
@@ -241,7 +222,6 @@ function onYTState(e) {
   if (PS.src !== 'yt') return;
   if (e.data === 1) {
     PS.playing = true; $('#tapHint').hidden = true;
-    onStarted();
   }
   else if (e.data === 2 || e.data === -1 || e.data === 5) PS.playing = false;
   else if (e.data === 0) { PS.playing = false; onEnded(); }
@@ -252,10 +232,10 @@ function onYTError(e) {
   const t = cur(); if (!t) return;
   dropCur(e.data === 101 || e.data === 150 ? `YouTube doesn't let “${t.title}” play here. Use ⋯ → Download, or pick another one` : `“${t.title}” isn't available on YouTube. Pick another one`);
 }
-lv.addEventListener('playing', () => { PS.playing = true; onStarted(); renderPP(); });
+lv.addEventListener('playing', () => { PS.playing = true; renderPP(); });
 lv.addEventListener('pause', () => { PS.playing = false; renderPP(); });
 lv.addEventListener('ended', () => { PS.playing = false; onEnded(); });
-function bumpRecent(id) { const r = store.get('recent', []).filter(x => x !== id); r.unshift(id); store.set('recent', r.slice(0, 60)); }
+
 
 /* media session (lock screen / headphone controls) */
 function setMediaSession(t) {
@@ -274,7 +254,7 @@ setInterval(() => {
     if (!seeking) { $('#seek').value = d ? Math.round(c / d * 1000) : 0; $('#seek').style.setProperty('--p', pct + '%'); $('#tCur').textContent = fmt(c); }
     $('#tDur').textContent = fmt(d);
     syncLyrics(c);
-    if (S.autoDl && PS.playing && !PS.dlAsked && c > 30 && PS.src === 'yt') { PS.dlAsked = true; if (ONLAP) queueDl(cur()); else syncNow(); }
+
     if ('mediaSession' in navigator && d && PS.playing) try { navigator.mediaSession.setPositionState({ duration: d, position: Math.min(c, d), playbackRate: 1 }); } catch {}
     if (PS.src === 'yt' && ytReady) { try { const st = yt.getPlayerState(); const pl = st === 1 || st === 3; if (pl !== PS.playing) { PS.playing = pl; renderPP(); } } catch {} }
   }
@@ -288,10 +268,6 @@ function renderPP() {
   if ('mediaSession' in navigator) try { navigator.mediaSession.playbackState = PS.playing ? 'playing' : 'paused'; } catch {}
   $$('.row').forEach(r => r.classList.toggle('cur', !!cur() && r.dataset.id === cur().id));
 }
-function renderLike() {
-  const t = cur(), on = t && likeSet.has(t.id);
-  for (const b of [$('#npLike'), $('#miniLike')]) { b.innerHTML = ic(on ? 'heartF' : 'heart'); b.classList.toggle('on', !!on); }
-}
 function renderPlayer() {
   const t = cur(); $('#mini').hidden = !t; if (!t) return;
   $('#miniTitle').textContent = t.title; $('#miniArtist').textContent = t.artist;
@@ -301,7 +277,7 @@ function renderPlayer() {
   $('#shuf').classList.toggle('on', PS.shuffle);
   $('#rep').classList.toggle('on', PS.repeat > 0); $('#rep').classList.toggle('one', PS.repeat === 2);
   const d = DLX[t.id]; $('#npDl').innerHTML = ic(d ? 'dlDone' : 'dl'); $('#npDl').classList.toggle('on', !!d);
-  renderLike(); renderPP(); setMode(S.mode);
+  renderPP(); setMode(S.mode);
 }
 function setMode(m, temp) {
   if (!temp) m = 'audio';   // audio-only app; video is shown only briefly when a phone needs one tap on the player to start
@@ -310,14 +286,6 @@ function setMode(m, temp) {
 }
 function openNP() { const np = $('#np'); if (np.classList.contains('open')) return; np.classList.add('open'); np.setAttribute('aria-hidden', 'false'); history.pushState({ np: 1 }, ''); }
 function closeNP(fromPop) { const np = $('#np'); if (!np.classList.contains('open')) return; np.classList.remove('open'); np.setAttribute('aria-hidden', 'true'); if (!fromPop && history.state && history.state.np) history.back(); }
-function toggleLike(t) {
-  if (!t) return;
-  if (likeSet.has(t.id)) { likeSet.delete(t.id); LIKES.splice(LIKES.indexOf(t.id), 1); toast('Removed from Liked Songs'); }
-  else { likeSet.add(t.id); LIKES.push(t.id); toast('Added to Liked Songs'); }
-  store.set('likes', LIKES); noteLike(t.id, likeSet.has(t.id)); renderLike();
-  if (route().name === 'list' && route().arg === 'liked') renderView();
-}
-
 /* ───────────────────────── lyrics ─────────────────────────
    From lrclib.net (free, no key): time-synced lines that follow the song when
    available (tap a line to jump there), plain lyrics otherwise. */
@@ -376,15 +344,14 @@ function syncLyrics(t, force) {
 
 /* ───────────────────────── sync: phone ⇄ laptop ─────────────────────────
    No account and no token. The laptop service (echo_laptop.py) keeps the shared
-   copy of likes, playlists and history. Echo in the laptop's own browser talks to
+   copy of playlists and the list of songs to download. Echo in the laptop's own browser talks to
    it directly; the phone is paired once by opening a link (the QR code in the
    laptop's settings) and then uses link.js. The pairing key stays in the page's
    address after the #, which is never sent to any server, so a home-screen icon
    or bookmark keeps working even if the browser wipes Echo's saved data. */
-const LIKE_TS = store.get('likeTs', {});            // id -> [liked 1/0, time changed]
-const DEV = store.get('dev') || (() => { const d = 'd' + Math.random().toString(36).slice(2, 10); store.set('dev', d); return d; })();
-const REQ = new Set(store.get('dlReq', []));          // songs this device asked the laptop to download
-const NOKEEP = new Set(store.get('noKeep', []));      // downloads you removed here: don't copy them back
+const DLW = store.get('dlw', {});                     // songs you asked to download: id -> [1 wanted / 0 removed, time]
+const wantDl = id => !!(DLW[id] && DLW[id][0]);
+const setDl = (id, on) => { DLW[id] = [on ? 1 : 0, Date.now()]; store.set('dlw', DLW); };
 let PAIR = store.get('pair', ''), LAP = store.get('lap', { name: '', files: [] });
 const ONLAP_PAGE = location.port === '8977';
 let ONLAP = ONLAP_PAGE;                                    // this browser runs on the laptop itself
@@ -403,13 +370,6 @@ function keepKey() { // the key stays in the address, and in the icon made by "A
     }).catch(() => {});
   }
 }
-const SWAPS = store.get('swaps', {});                  // uploads replaced earlier → their replacement, on every device
-function applySwaps() {
-  const to = id => { for (let n = 0; SWAPS[id] && n < 9; n++) id = SWAPS[id]; return id; };
-  let ch = false; for (const e of EV) if (SWAPS[e.i]) { e.i = to(e.i); ch = true; } if (ch) store.set('ev', EV);
-  for (const id of Object.keys(SWAPS)) { if (DLX[id]) { delete DLX[id]; store.set('dlx', DLX); idb.del(id + ':audio').catch(() => {}); } if (REQ.has(id)) { REQ.delete(id); REQ.add(to(id)); } }
-}
-function noteLike(id, on) { LIKE_TS[id] = [on ? 1 : 0, Date.now()]; store.set('likeTs', LIKE_TS); scheduleSync(); }
 function scheduleSync(ms = 4000) { clearTimeout(syncT); syncT = setTimeout(syncNow, ms); }
 async function line_() { // how to reach the shared copy from here
   ONLAP = await onLaptop();
@@ -423,62 +383,45 @@ function syncNow() {
     for (let tries = 0; ; tries++) {
       const got = await L.get(), R = got.state || {};
       const changed = merge(R);
-      LAP = { name: got.name || 'laptop', files: got.files || [] }; store.set('lap', LAP);
+      LAP = { name: got.name || 'laptop', files: got.files || [], failed: got.failed || [] }; store.set('lap', LAP);
       if (!changed) break;
       const r = await L.put({ base: got.rev, state: R });
       if (!r.conflict) break;                        // another device wrote in between: take its changes first
       if (tries > 3) throw new Error('busy');
     }
     store.set('lastSync', Date.now()); store.del('syncErr');
-    pullFromLaptop();
+    copyDownloads();
   })().catch(e => { store.set('syncErr', e.message); }).finally(() => { syncing = null; if (route().name === 'library') renderView(); }));
 }
 // Merges the shared copy R into this device and this device into R. → did R change?
 function merge(R) {
     const before = JSON.stringify(R);
-    // likes: the newest change wins on both devices
-    for (const id of LIKES) if (!LIKE_TS[id]) LIKE_TS[id] = [1, 0];
-    for (const [id, v] of Object.entries(R.likes || {})) if (!LIKE_TS[id] || v[1] > LIKE_TS[id][1]) LIKE_TS[id] = v;
-    LIKES.length = 0; likeSet.clear();
-    Object.entries(LIKE_TS).filter(([, v]) => v[0]).sort((a, b) => a[1][1] - b[1][1]).forEach(([id]) => { LIKES.push(id); likeSet.add(id); });
-    store.set('likes', LIKES); store.set('likeTs', LIKE_TS); R.likes = LIKE_TS;
-    R.sw = R.sw || {}; for (const [a, b] of Object.entries(R.sw)) if (!SWAPS[a] && SWAPS[b] !== a) SWAPS[a] = b; store.set('swaps', SWAPS); R.sw = SWAPS;
-    // history: everything from both devices
-    const key = e => e.i + '|' + e.k + '|' + e.t, have = new Set(EV.map(key));
-    for (const r of R.ev || []) { const e = { i: SWAPS[r[0]] || r[0], a: r[1], k: r[2], t: r[3] }; if (!have.has(key(e))) { EV.push(e); have.add(key(e)); } }
-    applySwaps();
-    EV.sort((a, b) => a.t - b.t); if (EV.length > 5000) EV.splice(0, EV.length - 5000);
-    store.set('ev', EV); R.ev = EV.map(e => [e.i, e.a, e.k, e.t]);
+    // downloads: the newest choice wins on every device
+    R.dl = R.dl || {};
+    for (const [id, v] of Object.entries(R.dl)) if (!DLW[id] || v[1] > DLW[id][1]) DLW[id] = v;
+    store.set('dlw', DLW); R.dl = DLW;
+    for (const id of Object.keys(DLX)) if (!wantDl(id)) dropLocal(id);
     // playlists: newest version of each wins (deleted ones are kept as a marker)
     for (const [id, pl] of Object.entries(R.pl || {})) if (!PL[id] || (pl.at || 0) > (PL[id].at || 0)) PL[id] = pl;
     store.set('pl', PL); R.pl = PL;
     // song names so the other device can show them
     R.meta = R.meta || {};
     for (const [id, m] of Object.entries(R.meta)) if (!META[id]) META[id] = { id, title: m[0], artist: m[1], art: m[2] || undefined, album: m[3] || '', dur: m[4] || 0, fixed: true };
-    for (const id of new Set([...LIKES, ...EV.map(e => e.i), ...Object.values(PL).flatMap(x => x.ids || [])])) {
+    for (const id of new Set([...listed(), ...Object.keys(DLW).filter(wantDl)])) {
       const m = META[id]; if (m && m.title && !String(id).startsWith('local:') && (!R.meta[id] || (!R.meta[id][4] && m.dur))) R.meta[id] = [m.title, m.artist || '', m.art || '', m.album || '', Math.round(m.dur || 0)];
     }
     saveMeta();
-    const rec = [...new Set([...store.get('recent', []), ...(R.recent || [])].map(i => SWAPS[i] || i))].slice(0, 60); store.set('recent', rec); R.recent = rec;
-    for (const id of [...REQ]) if (DLX[id]) REQ.delete(id);
-    store.set('dlReq', [...REQ]);
-    R.req = R.req || {}; if (REQ.size) R.req[DEV] = [...REQ]; else delete R.req[DEV];
-    R.v = 2;
+    R.v = 3;
     return JSON.stringify(R) !== before;
 }
-// songs worth keeping: liked, in a playlist, finished, or played without skipping (newest first)
-function wantedIds() {
-  const skipped = new Set(), played = [];
-  for (const e of EV) { if (e.k === 'skip') skipped.add(e.i); else if (e.k === 'done') { skipped.delete(e.i); played.push(e.i); } else if (e.k === 'play' || e.k === 'pick') played.push(e.i); }
-  const lists = Object.values(PL).flatMap(p => p.del ? [] : p.ids || []);
-  return [...new Set([...LIKES.slice().reverse(), ...lists, ...played.reverse().filter(i => !skipped.has(i))])].filter(i => /^[\w-]{11}$/.test(i));
-}
 const onWifi = () => { const c = navigator.connection; return !c || !c.type || c.type === 'wifi' || c.type === 'ethernet'; };
-async function pullFromLaptop() {
-  if (!S.autoDl || (!ONLAP && S.wifiOnly && !onWifi())) return;
-  const there = new Set(LAP.files); let n = 0;
-  for (const id of new Set([...REQ, ...wantedIds()])) if (there.has(id) && !DLX[id] && !NOKEEP.has(id) && queueDl(META[id] || { id, title: 'Song', artist: '' })) n++;
-  if (n > 2) toast(`Copying ${n} songs from your laptop so they play offline`);
+const missing = () => Object.keys(DLW).filter(i => wantDl(i) && !DLX[i]);
+let again = null;
+function copyDownloads() { // only songs you asked for
+  for (const id of missing()) if (LAP.failed.includes(id)) { setDl(id, 0); toast(`“${(META[id] || {}).title || 'That song'}” can't be downloaded. Try another upload`, 5000); scheduleSync(); }
+  const left = missing(); if (!left.length) return;
+  if (ONLAP || !S.wifiOnly || onWifi()) left.filter(i => LAP.files.includes(i)).forEach(i => queueDl(META[i] || { id: i, title: 'Song', artist: '' }));
+  clearTimeout(again); again = setTimeout(syncNow, 15000); // the laptop is still downloading some
 }
 
 /* ───────────────────────── downloads ─────────────────────────
@@ -507,44 +450,38 @@ async function fetchSong(id, onProgress) {
   if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'laptop service ' + r.status);
   return r.blob();
 }
-// ⋯ → Download, or the arrow in the player
+// Nothing is downloaded unless you ask: ⋯ → Download, the arrow in the player, or a playlist's download button.
 async function download(t) {
   if (!ONLAP) ONLAP = await onLaptop();
   if (!ONLAP && !PAIR) { connectHelp(); return; }
-  NOKEEP.delete(t.id); store.set('noKeep', [...NOKEEP]); REQ.add(t.id); store.set('dlReq', [...REQ]);
-  if (ONLAP || LAP.files.includes(t.id)) {
-    const tn = toast(`Downloading “${t.title}”…`, 0);
-    try { await saveLocal(t, 'audio', await fetchSong(t.id, p => tn.set(`Downloading “${t.title}”`, p))); tn.set(`“${t.title}” is on this device and plays offline`); tn.hide(3500); scheduleSync(); return; }
-    catch (e) { tn.hide(); if (ONLAP) { toast('Download failed: ' + String(e.message).replace(/^ERROR:\s*/, '').slice(0, 140), 5000); return; } }
-  }
-  await syncNow();
-  toast(store.get('syncErr') ? `Saved. “${t.title}” downloads when your laptop is on` : `Your laptop is downloading “${t.title}”. It'll be here in a minute or two`, 4500);
-  [25, 60, 120].forEach(n => setTimeout(() => REQ.has(t.id) && syncNow(), n * 1000));
+  if (!listed().has(t.id)) { addToPlaylist(t, () => download(t)); return; } // downloads live in your playlists
+  await downloadAll([t]);
 }
-// Everything you like, add to a playlist or listen to is copied here in the background, one at a time.
+async function downloadAll(ts) {
+  if (!ONLAP) ONLAP = await onLaptop();
+  if (!ONLAP && !PAIR) { connectHelp(); return; }
+  const todo = ts.filter(t => !DLX[t.id] && !String(t.id).startsWith('local:')); if (!todo.length) { toast('Already downloaded'); return; }
+  todo.forEach(t => { if (!META[t.id]) META[t.id] = t; setDl(t.id, 1); }); saveMeta();
+  const name = todo.length === 1 ? `“${todo[0].title}”` : todo.length + ' songs';
+  toast(`Downloading ${name}…`, 4000); await syncNow();
+  if (store.get('syncErr')) toast(`${name} will download when your laptop is on`, 4500);
+}
 const dlQ = []; let dlBusy = false;
 function queueDl(t) {
-  if (!t || DLX[t.id] || String(t.id).startsWith('local:') || dlQ.some(x => x.id === t.id)) return false;
+  if (!t || DLX[t.id] || !wantDl(t.id) || String(t.id).startsWith('local:') || dlQ.some(x => x.id === t.id)) return false;
   dlQ.push(t); runDl(); return true;
 }
 async function runDl() {
   if (dlBusy) return; dlBusy = true; let got = 0, fails = 0;
   try {
     while (dlQ.length && fails < 2) {
-      const t = dlQ.shift(); if (DLX[t.id]) continue;
+      const t = dlQ.shift(); if (DLX[t.id] || !wantDl(t.id)) continue;
       try { await saveLocal(t, 'audio', await fetchSong(t.id)); got++; fails = 0; store.del('copyErr'); } catch (e) { fails++; store.set('copyErr', e.message); }
     }
-  } finally { dlQ.length = 0; dlBusy = false; if (got) scheduleSync(); if (got && route().arg === 'dl') renderView(); }
-}
-async function downloadHistory() {
-  if (!ONLAP && !PAIR) { connectHelp(); return; }
-  await syncNow(); if (store.get('syncErr')) { toast('Your laptop isn’t reachable. Is it on?'); return; }
-  const left = wantedIds().filter(i => !DLX[i]), there = new Set(LAP.files); left.forEach(i => NOKEEP.delete(i)); store.set('noKeep', [...NOKEEP]);
-  left.filter(i => there.has(i)).forEach(i => queueDl(META[i] || { id: i, title: 'Song', artist: '' }));
-  toast(left.length ? `Getting ${left.length} songs` : 'Everything is already on this device');
+  } finally { dlQ.length = 0; dlBusy = false; if (got) { toast(got === 1 ? 'Downloaded. Plays offline now' : got + ' songs downloaded. They play offline now'); if (route().name === 'list') renderView(); } }
 }
 function connectHelp() {
-  sheet(`<div class="grab"></div><h3>Connect to your laptop</h3><p class="muted small">Your laptop downloads the songs and keeps everything in sync. Connect once, no account needed:</p>
+  sheet(`<div class="grab"></div><h3>Connect to your laptop</h3><p class="muted small">Your laptop does the downloading and keeps your playlists in sync. Connect once, no account needed:</p>
     <ol class="steps"><li>On the laptop, open Echo with the <b>Echo</b> icon on the desktop and go to <b>Settings</b>. A QR code is shown.</li><li>Scan it with this phone's camera and open the link in Brave.</li><li>In Brave's menu tap <b>Add to Home screen</b>, and use that icon from then on.</li></ol>`);
 }
 async function showPairing(box) {
@@ -560,19 +497,10 @@ async function saveLocal(t, kind, blob) {
   if (!META[t.id]) { META[t.id] = t; saveMeta(); }
   if (cur() && cur().id === t.id) renderPlayer();
 }
-async function removeLocal(id) {
-  for (const k of ['audio', 'video']) await idb.del(id + ':' + k).catch(() => {});
-  NOKEEP.add(id); store.set('noKeep', [...NOKEEP]);
-  delete DLX[id]; store.set('dlx', DLX); toast('Removed download'); renderView(); if (cur() && cur().id === id) renderPlayer();
-}
-function importFiles(files) {
-  [...files].forEach(async f => {
-    const kind = f.type.startsWith('video') ? 'video' : 'audio';
-    const base = f.name.replace(/\.[^.]+$/, ''); const p = base.split(/\s+-\s+/);
-    const t = { id: 'local:' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7), title: p[1] || base, artist: p[1] ? p[0] : 'Local file', raw: base };
-    META[t.id] = t; saveMeta(); await saveLocal(t, kind, f); toast('Imported ' + f.name); renderView();
-  });
-}
+function dropLocal(id) { for (const k of ['audio', 'video']) idb.del(id + ':' + k).catch(() => {}); delete DLX[id]; store.set('dlx', DLX); if (cur() && cur().id === id) renderPlayer(); }
+function removeLocal(id) { setDl(id, 0); dropLocal(id); scheduleSync(); toast('Removed download'); renderView(); }
+// a song that's in none of your playlists any more doesn't keep its download
+function tidy(ids) { const keep = listed(); ids.forEach(id => { if (!keep.has(id) && (DLX[id] || wantDl(id))) { setDl(id, 0); dropLocal(id); } }); }
 
 /* ───────────────────────── sheets, toast ───────────────────────── */
 function sheet(html) { $('#sheet').innerHTML = html; $('#sheetWrap').hidden = false; return $('#sheet'); }
@@ -587,19 +515,17 @@ function toast(msg, ms = 2600) {
 function trackMenu(t, opts = {}) {
   const s = sheet(`<div class="grab"></div>
     <div class="sh-head"><div><b>${esc(t.title)}</b><span>${esc(t.artist)}</span></div></div>
-    <button class="mi" data-a="like">${ic(likeSet.has(t.id) ? 'heartF' : 'heart')}${likeSet.has(t.id) ? 'Remove from Liked Songs' : 'Add to Liked Songs'}</button>
     <button class="mi" data-a="pl">${ic('plus')}Add to playlist</button>
     ${opts.plId ? `<button class="mi" data-a="rmpl">${ic('x')}Remove from this playlist</button>` : ''}
     <button class="mi" data-a="next">${ic('next2')}Play next</button>
     <button class="mi" data-a="queue">${ic('queue')}Add to queue</button>
-    ${String(t.id).startsWith('local:') ? '' : `<button class="mi" data-a="dla">${ic('dl')}Download</button>`}
+    ${DLX[t.id] ? '' : `<button class="mi" data-a="dla">${ic('dl')}Download</button>`}
     ${DLX[t.id] ? `<button class="mi" data-a="rmdl">${ic('trash')}Remove download</button>` : ''}
     ${String(t.id).startsWith('local:') ? '' : `<button class="mi" data-a="share">${ic('share')}Share</button><a class="mi" href="https://www.youtube.com/watch?v=${esc(t.id)}" target="_blank" rel="noopener">${ic('yt')}Open on YouTube</a>`}`);
   s.onclick = async e => {
     const b = e.target.closest('[data-a]'); if (!b) return; const a = b.dataset.a; closeSheet();
-    if (a === 'like') toggleLike(t);
-    else if (a === 'pl') addToPlaylist(t);
-    else if (a === 'rmpl') { const p = PL[opts.plId]; p.ids = p.ids.filter(x => x !== t.id); p.at = Date.now(); store.set('pl', PL); scheduleSync(); renderView(); }
+    if (a === 'pl') addToPlaylist(t);
+    else if (a === 'rmpl') { const p = PL[opts.plId]; p.ids = p.ids.filter(x => x !== t.id); p.at = Date.now(); store.set('pl', PL); tidy([t.id]); scheduleSync(); renderView(); }
     else if (a === 'next') { if (!cur()) playQueue([t], 0, 'Queue'); else { PS.q.splice(PS.i + 1, 0, t); toast('Playing next'); } }
     else if (a === 'queue') { if (!cur()) playQueue([t], 0, 'Queue'); else { PS.q.push(t); toast('Added to queue'); } }
     else if (a === 'dla') download(t);
@@ -608,13 +534,13 @@ function trackMenu(t, opts = {}) {
   };
 }
 function shareTrack(t) { const url = 'https://www.youtube.com/watch?v=' + t.id; if (navigator.share) navigator.share({ title: t.title + ' — ' + t.artist, url }).catch(() => {}); else navigator.clipboard.writeText(url).then(() => toast('Link copied')); }
-function addToPlaylist(t) {
+function addToPlaylist(t, then) {
   const items = Object.entries(PL).filter(([, p]) => !p.del).sort((a, b) => b[1].at - a[1].at);
-  const s = sheet(`<div class="grab"></div><h3>Add to playlist</h3><button class="mi" data-new="1">${ic('plus')}New playlist</button>` + items.map(([id, p]) => `<button class="mi" data-id="${esc(id)}">${ic('music')}${esc(p.name)} <span class="muted small">· ${p.ids.length}</span></button>`).join(''));
+  const s = sheet(`<div class="grab"></div><h3>${then ? 'Download into which playlist?' : 'Add to playlist'}</h3><button class="mi" data-new="1">${ic('plus')}New playlist</button>` + items.map(([id, p]) => `<button class="mi" data-id="${esc(id)}">${ic('music')}${esc(p.name)} <span class="muted small">· ${p.ids.length}</span></button>`).join(''));
   s.onclick = e => {
-    const b = e.target.closest('button'); if (!b) return;
-    if (b.dataset.new) { const n = prompt('Playlist name', 'My playlist #' + (items.length + 1)); if (!n) return; const id = 'p' + Date.now().toString(36); PL[id] = { name: n, ids: [t.id], at: Date.now() }; store.set('pl', PL); scheduleSync(); closeSheet(); toast('Added to ' + n); }
-    else if (b.dataset.id) { const p = PL[b.dataset.id]; if (!p.ids.includes(t.id)) p.ids.push(t.id); p.at = Date.now(); store.set('pl', PL); scheduleSync(); closeSheet(); toast('Added to ' + p.name); }
+    const b = e.target.closest('button'); if (!b) return; META[t.id] = META[t.id] || t;
+    if (b.dataset.new) { const n = prompt('Playlist name', 'My playlist #' + (items.length + 1)); if (!n) return; const id = 'p' + Date.now().toString(36); PL[id] = { name: n, ids: [t.id], at: Date.now() }; store.set('pl', PL); scheduleSync(); closeSheet(); toast('Added to ' + n); saveMeta(); if (then) then(); }
+    else if (b.dataset.id) { const p = PL[b.dataset.id]; if (!p.ids.includes(t.id)) p.ids.push(t.id); p.at = Date.now(); store.set('pl', PL); scheduleSync(); closeSheet(); toast('Added to ' + p.name); saveMeta(); if (then) then(); }
   };
 }
 function openQueue() {
@@ -639,26 +565,24 @@ function openSettings() {
     <div class="help" id="lapSt">Checking…</div><div id="pairBox"></div>
     <div class="tog"><span>Copy songs from the laptop only on Wi-Fi</span><input type="checkbox" id="sWifi" ${S.wifiOnly ? 'checked' : ''}></div>
     <div class="tog"><span>Play downloaded copy when available (works offline and in background)</span><input type="checkbox" id="sLoc" ${S.preferLocal ? 'checked' : ''}></div>
-    <div class="tog"><span>Keep every song I like or listen to on this device</span><input type="checkbox" id="sAdl" ${S.autoDl ? 'checked' : ''}></div>
     <div class="bar"><button class="btn acc" id="sSave">Save</button><button class="btn ghost" id="sExp">Back up data</button><label class="btn ghost" style="margin:0;color:var(--tx)">Restore<input type="file" id="sImp" accept="application/json" hidden></label></div>
-    <div class="bar"><button class="btn ghost" id="sClr">Clear listening history</button></div>
-    <p class="help" style="margin-top:18px">Your likes, playlists, history and music stay on your own devices. Echo is not affiliated with YouTube or Spotify.</p>`);
+    
+    <p class="help" style="margin-top:18px">Your playlists and music stay on your own devices. Echo is not affiliated with YouTube or Spotify.</p>`);
   const status = () => { const st = $('#lapSt'), last = store.get('lastSync'), err = store.get('syncErr'), ce = store.get('copyErr'); if (!st) return;
-    const left = wantedIds().filter(i => !DLX[i] && !NOKEEP.has(i)).length;
-    st.innerHTML = ONLAP ? `✓ This is your laptop. ${LAP.files.length} songs downloaded to Music/Echo.` : !PAIR ? 'Not connected. <a href="#" id="howC">How to connect</a> (once, no account)'
-      : (err ? `Laptop not reachable right now (${esc(err)}). ` : '✓ Connected. ') + (last ? 'Last synced ' + new Date(last).toLocaleString() + '. ' : '') + (left ? left + ' songs still to copy' + (ce ? ' (' + esc(ce) + ')' : '') + '.' : 'All songs are on this phone.');
+    const left = missing().length;
+    st.innerHTML = ONLAP ? `✓ This is your laptop. Downloads are saved to Music/Echo.` : !PAIR ? 'Not connected. <a href="#" id="howC">How to connect</a> (once, no account)'
+      : (err ? `Laptop not reachable right now (${esc(err)}). ` : '✓ Connected. ') + (last ? 'Last synced ' + new Date(last).toLocaleString() + '. ' : '') + (left ? left + (left === 1 ? ' song' : ' songs') + ' still downloading' + (ce ? ' (' + esc(ce) + ')' : '') + '.' : 'All your downloads are on this phone.');
     const h = $('#howC'); if (h) h.onclick = e => { e.preventDefault(); connectHelp(); }; };
   status(); onLaptop().then(ok => { ONLAP = ok; status(); const b = $('#pairBox'); if (ok && b) showPairing(b).catch(() => { b.innerHTML = '<p class="help">Couldn’t load the QR code. Check your connection.</p>'; }); else if (PAIR) syncNow().then(status); });
   $('#sSave', s).onclick = () => {
     S.wifiOnly = $('#sWifi').checked;
-    S.preferLocal = $('#sLoc').checked; S.autoDl = $('#sAdl').checked; saveS(); closeSheet(); toast('Saved'); renderView();
+    S.preferLocal = $('#sLoc').checked; saveS(); closeSheet(); toast('Saved'); renderView();
   };
   $('#sExp', s).onclick = () => {
     const data = {}; for (const k of store.keys()) if (!/^(yt|lrc):/.test(k)) data[k] = store.get(k);
     const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: 'application/json' })); a.download = 'echo-backup-' + dayKey() + '.json'; a.click();
   };
   $('#sImp', s).onchange = async e => { try { const d = JSON.parse(await e.target.files[0].text()); for (const [k, v] of Object.entries(d)) store.set(k, v); toast('Restored — reloading'); setTimeout(() => location.reload(), 800); } catch { toast('That file is not an Echo backup'); } };
-  $('#sClr', s).onclick = () => { if (!confirm('Clear listening history? Likes, playlists and downloads are kept.')) return; EV.length = 0; store.set('ev', EV); store.set('recent', []); closeSheet(); renderView(); };
 }
 
 /* ───────────────────────── views ───────────────────────── */
@@ -689,7 +613,7 @@ function viewSearch(q = '') {
       : '<p class="empty">Search, then tap the one you want. It plays as audio.</p>';
   };
   // songs you already have: shown while you type, and offline
-  const mine = s => { const w = s.split(/\s+/).map(norm).filter(Boolean); return w.length ? [...new Set([...Object.keys(DLX), ...LIKES, ...Object.values(PL).flatMap(p => p.ids || [])])].map(i => META[i]).filter(t => t && t.title && w.every(x => norm(t.title + ' ' + t.artist).includes(x))).slice(0, 5) : []; };
+  const mine = s => { const w = s.split(/\s+/).map(norm).filter(Boolean); return w.length ? [...new Set([...Object.keys(DLX), ...listed()])].map(i => META[i]).filter(t => t && t.title && w.every(x => norm(t.title + ' ' + t.artist).includes(x))).slice(0, 5) : []; };
   const pick = t => rowHTML({ ...t, title: t.raw || t.title, artist: t.ch || t.artist }, '@').replace('class="row', 'class="row pick');
   let tok = 0;
   const lib = s => { const loc = mine(s); sr.innerHTML = (loc.length ? `<h3 class="sh">In your library</h3><div id="srl">${loc.map((t, i) => rowHTML(t, i)).join('')}</div>` : '') + '<div id="sra"></div>'; if (loc.length) bindRows($('#srl'), loc, 'Search', '', { single: true }); };
@@ -708,24 +632,18 @@ function viewSearch(q = '') {
 }
 function viewLibrary() {
   const pls = Object.entries(PL).filter(([, p]) => !p.del).sort((a, b) => b[1].at - a[1].at);
-  const nd = Object.keys(DLX).length;
-  V.innerHTML = `<div class="top"><h1>Your Library</h1><div><button class="ib" id="lNew" aria-label="New playlist">${ic('plus')}</button><button class="ib" id="gear" aria-label="Settings">${ic('gear')}</button></div></div>
+  V.innerHTML = `<div class="top"><h1>Playlists</h1><div><button class="ib" id="lNew" aria-label="New playlist">${ic('plus')}</button><button class="ib" id="gear" aria-label="Settings">${ic('gear')}</button></div></div>
     <div id="ll">
-    <div class="row" data-go="list/liked"><div class="cov liked-cov">${ic('heartF')}</div><div class="rm"><b>Liked Songs</b><span>Playlist · ${LIKES.length} songs</span></div></div>
-    <div class="row" data-go="list/dl"><div class="cov dl-cov">${ic('dl')}</div><div class="rm"><b>Downloads</b><span>Available offline · ${nd} ${nd === 1 ? 'item' : 'items'}</span></div></div>
-    <div class="row" data-go="list/recent"><div class="cov hist-cov">${ic('clock')}</div><div class="rm"><b>Recently played</b><span>History</span></div></div>
-    ${pls.map(([id, p]) => `<div class="row" data-go="list/pl:${esc(id)}"><div class="cov pl-cov">${ic('music')}</div><div class="rm"><b>${esc(p.name)}</b><span>Playlist · ${p.ids.length} songs</span></div></div>`).join('')}
+    ${pls.map(([id, p]) => `<div class="row" data-go="list/pl:${esc(id)}"><div class="cov pl-cov">${ic('music')}</div><div class="rm"><b>${esc(p.name)}</b><span>${count(p.ids)}${p.ids.length && p.ids.every(i => DLX[i]) ? ' · downloaded' : ''}</span></div></div>`).join('') || '<p class="empty">No playlists yet. Tap + to make one.</p>'}
     </div>${!PAIR && !ONLAP ? `<button class="note" id="lcon" style="width:100%;text-align:left"><b>Connect to your laptop</b><br>For downloads and sync. Once, no account.</button>` : ''}`;
   const lc = $('#lcon'); if (lc) lc.onclick = connectHelp;
   $('#gear').onclick = openSettings;
-  $('#lNew').onclick = () => { const n = prompt('Playlist name', 'My playlist #' + (pls.length + 1)); if (!n) return; const id = 'p' + Date.now().toString(36); PL[id] = { name: n, ids: [], at: Date.now() }; store.set('pl', PL); go('list/pl:' + id); };
+  $('#lNew').onclick = () => { const n = prompt('Playlist name', 'My playlist #' + (pls.length + 1)); if (!n) return; const id = 'p' + Date.now().toString(36); PL[id] = { name: n, ids: [], at: Date.now() }; store.set('pl', PL); scheduleSync(); go('list/pl:' + id); };
   $('#ll').onclick = e => { const r = e.target.closest('[data-go]'); if (r) go(r.dataset.go); };
 }
+const count = ids => ids.length + (ids.length === 1 ? ' song' : ' songs');
 async function resolveList(key) {
-  if (key === 'liked') return { title: 'Liked Songs', sub: LIKES.length + ' songs', ids: LIKES.slice().reverse(), kind: 'liked', hc: '#4a2bd4' };
-  if (key === 'recent') return { title: 'Recently played', sub: 'Your listening history', ids: store.get('recent', []), hc: '#7a3b00' };
-  if (key === 'dl') return { title: 'Downloads', sub: 'Plays offline, even in the background', ids: Object.entries(DLX).sort((a, b) => (b[1].at || 0) - (a[1].at || 0)).map(x => x[0]), kind: 'dl', hc: '#0d6b3a' };
-  if (key.startsWith('pl:')) { const p = PL[key.slice(3)]; return p && !p.del ? { title: p.name, sub: p.ids.length + ' songs', ids: p.ids.slice(), plId: key.slice(3) } : null; }
+  if (key.startsWith('pl:')) { const p = PL[key.slice(3)]; return p && !p.del ? { title: p.name, sub: count(p.ids), ids: p.ids.slice(), plId: key.slice(3) } : null; }
   return null;
 }
 async function viewList(key) {
@@ -736,19 +654,18 @@ async function viewList(key) {
   if (!L) { V.innerHTML += '<p class="empty">This list doesn’t exist any more.</p>'; return; }
   const tracks = (await metas(L.ids)).filter(Boolean);
   if (route().arg !== key) return;
-  const cover = L.kind === 'liked' ? `<div class="liked-cov">${ic('heartF')}</div>` : L.kind === 'dl' ? `<div class="dl-cov">${ic('dl')}</div>` : `<div class="pl-cov">${ic('music')}</div>`;
+  const cover = `<div class="pl-cov">${ic('music')}</div>`;
   V.innerHTML = `<div class="lh" style="--hc:${esc(L.hc || '#3a3a3a')}"><button class="ib back" id="bk">${ic('back')}</button><div class="bigcov">${cover}</div>
     <div class="lh-info"><h2>${esc(L.title)}</h2><p>${esc(L.sub || '')}</p></div>
-    <div class="lh-act">${L.kind === 'dl' ? `<button class="btn ghost" id="dlAll">Download all I've listened to</button><label class="ib" title="Import file">${ic('upload')}<input type="file" id="imp" accept="audio/*,video/*" multiple hidden></label>` : ''}${L.plId ? `<button class="ib" id="plDel" aria-label="Delete playlist">${ic('trash')}</button>` : ''}<span class="sp"></span>
+    <div class="lh-act">${tracks.length ? `<button class="ib${tracks.every(t => DLX[t.id]) ? ' on' : ''}" id="dlAll" aria-label="Download playlist">${ic(tracks.every(t => DLX[t.id]) ? 'dlDone' : 'dl')}</button>` : ''}${L.plId ? `<button class="ib" id="plDel" aria-label="Delete playlist">${ic('trash')}</button>` : ''}<span class="sp"></span>
       <button class="ib${PS.shuffle ? ' on' : ''}" id="lShuf" aria-label="Shuffle">${ic('shuffle')}</button><button class="playbig" id="lPlay" aria-label="Play">${ic('play')}</button></div></div>
-    <div id="lt">${tracks.length ? tracks.map((t, i) => rowHTML(t, i)).join('') : `<p class="empty">${L.kind === 'dl' ? 'No downloads yet. Use ⋯ → Download on any song, or import a file with the upload button.' : L.plId ? 'Empty playlist — add songs with ⋯ → Add to playlist.' : 'Nothing here yet.'}</p>`}</div>`;
+    <div id="lt">${tracks.length ? tracks.map((t, i) => rowHTML(t, i)).join('') : `<p class="empty">${L.plId ? 'Empty playlist — add songs with ⋯ → Add to playlist.' : 'Nothing here yet.'}</p>`}</div>`;
   $('#bk').onclick = () => history.length > 1 ? history.back() : go('library');
   $('#lPlay').onclick = () => tracks.length && playQueue(tracks, 0, L.title, key);
   $('#lShuf').onclick = () => { PS.shuffle = !PS.shuffle; $('#lShuf').classList.toggle('on', PS.shuffle); renderPlayer(); if (PS.shuffle && tracks.length) playQueue(tracks, Math.floor(Math.random() * tracks.length), L.title, key); };
   bindRows($('#lt'), tracks, L.title, key, { plId: L.plId });
-  const imp = $('#imp'); if (imp) imp.onchange = e => importFiles(e.target.files);
-  const da = $('#dlAll'); if (da) da.onclick = downloadHistory;
-  const pd = $('#plDel'); if (pd) pd.onclick = () => { if (confirm('Delete “' + L.title + '”?')) { PL[L.plId] = { name: L.title, ids: [], at: Date.now(), del: true }; store.set('pl', PL); scheduleSync(); go('library'); } };
+  const da = $('#dlAll'); if (da) da.onclick = () => downloadAll(tracks);
+  const pd = $('#plDel'); if (pd) pd.onclick = () => { if (confirm('Delete “' + L.title + '”?')) { PL[L.plId] = { name: L.title, ids: [], at: Date.now(), del: true }; store.set('pl', PL); tidy(L.ids); scheduleSync(); go('library'); } };
 }
 function renderView() {
   keepKey();
@@ -761,11 +678,11 @@ function renderView() {
 }
 
 /* ───────────────────────── wiring ───────────────────────── */
-$('#tabs').innerHTML = `<a href="#search" data-tab="search">${ic('search')}Search</a><a href="#library" data-tab="library">${ic('lib')}Your Library</a>`;
-$('#npCover').innerHTML = ic('music'); $('#npClose').innerHTML = ic('down'); $('#npMore').innerHTML = ic('more');
+$('#tabs').innerHTML = `<a href="#search" data-tab="search">${ic('search')}Search</a><a href="#library" data-tab="library">${ic('lib')}Playlists</a>`;
+$('#npAdd').innerHTML = $('#miniAdd').innerHTML = ic('plus'); $('#npCover').innerHTML = ic('music'); $('#npClose').innerHTML = ic('down'); $('#npMore').innerHTML = ic('more');
 $('#prev').innerHTML = ic('prev'); $('#next').innerHTML = ic('next'); $('#shuf').innerHTML = ic('shuffle'); $('#rep').innerHTML = ic('repeat');
 $('#npShare').innerHTML = ic('share'); $('#npQueue').innerHTML = ic('queue'); $('#npDl').innerHTML = ic('dl');
-$('#mini').onclick = e => { if (e.target.closest('#miniPP')) { toggle(); return; } if (e.target.closest('#miniLike')) { toggleLike(cur()); return; } openNP(); };
+$('#mini').onclick = e => { if (e.target.closest('#miniPP')) { toggle(); return; } if (e.target.closest('#miniAdd')) { if (cur()) addToPlaylist(cur()); return; } openNP(); };
 $('#npClose').onclick = () => closeNP();
 $('#npMore').onclick = () => cur() && trackMenu(cur());
 $('#pp').onclick = toggle; $('#next').onclick = () => next(true); $('#prev').onclick = prev;
@@ -776,7 +693,7 @@ $('#shuf').onclick = () => {
   renderPlayer();
 };
 $('#rep').onclick = () => { PS.repeat = (PS.repeat + 1) % 3; renderPlayer(); toast(['Repeat off', 'Repeat all', 'Repeat one'][PS.repeat], 1200); };
-$('#npLike').onclick = () => toggleLike(cur());
+$('#npAdd').onclick = () => cur() && addToPlaylist(cur());
 $('#npDl').onclick = () => { const t = cur(); if (!t) return; if (String(t.id).startsWith('local:')) { toast('Already on your device'); return; } if (DLX[t.id]) { const sh = sheet(`<div class="grab"></div><h3>Downloaded</h3><button class="mi" data-k="rm">${ic('trash')}Remove download</button>`); sh.onclick = e => { if (e.target.closest('[data-k]')) { closeSheet(); removeLocal(t.id); } }; return; } download(t); };
 $('#npShare').onclick = () => cur() && shareTrack(cur());
 $('#npQueue').onclick = openQueue;
@@ -788,6 +705,11 @@ document.addEventListener('keydown', e => { if (e.target.matches('input')) retur
 (() => { let y0 = null; const np = $('#np'); np.addEventListener('touchstart', e => { y0 = np.scrollTop <= 0 && !e.target.closest('#seek,.np-media') ? e.touches[0].clientY : null; }, { passive: true }); np.addEventListener('touchend', e => { if (y0 != null && e.changedTouches[0].clientY - y0 > 110) closeNP(); y0 = null; }, { passive: true }); })();
 
 pruneCache();
+if (!store.get('v3')) { // older versions liked, logged and downloaded on their own: start clean, keep playlists
+  for (const k of ['likes', 'likeTs', 'ev', 'recent', 'swaps', 'dlReq', 'noKeep', 'dlx', 'lap']) store.del(k);
+  for (const id of Object.keys(DLX)) delete DLX[id]; idb.all().then(l => l.forEach(x => idb.del(x.key))).catch(() => {}); LAP = { name: '', files: [], failed: [] }; store.set('v3', 1);
+}
+LAP.failed = LAP.failed || [];
 idb.kvGet('settings').then(saved => { if (saved && !localStorage.getItem('echo:settings')) { Object.assign(S, saved); delete S.ghToken; } saveS(); }).catch(() => {});
 for (const k of ['syncGist', 'inboxStore', 'laptop', 'helperSeen', 'pullNoted']) store.del(k);
 renderView();

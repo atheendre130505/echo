@@ -11,7 +11,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon.svg">
-<link rel="stylesheet" href="style.css?v=16">
+<link rel="stylesheet" href="style.css?v=17">
 </head>
 <body>
 <main id="view"></main>
@@ -19,7 +19,7 @@
 <div id="mini" hidden>
   <div class="mini-body">
     <div class="mini-meta"><b id="miniTitle"></b><span id="miniArtist"></span></div>
-    <button id="miniLike" class="ib" aria-label="Like"></button>
+    <button id="miniAdd" class="ib" aria-label="Add to playlist"></button>
     <button id="miniPP" class="ib" aria-label="Play or pause"></button>
   </div>
   <div class="mini-prog"><i id="miniBar"></i></div>
@@ -45,7 +45,7 @@
   </div>
   <div class="np-meta">
     <div class="np-meta-t"><h2 id="npTitle"></h2><p id="npArtist"></p></div>
-    <button id="npLike" class="ib" aria-label="Like"></button>
+    <button id="npAdd" class="ib" aria-label="Add to playlist"></button>
   </div>
   <div class="np-prog">
     <input type="range" id="seek" min="0" max="1000" value="0" aria-label="Seek">
@@ -73,8 +73,8 @@
 <div id="sheetWrap" hidden><div class="sheet-scrim"></div><div id="sheet" class="sheet"></div></div>
 <div id="toast" hidden></div>
 
-<script src="link.js?v=16"></script>
-<script src="app.js?v=16"></script>
+<script src="link.js?v=17"></script>
+<script src="app.js?v=17"></script>
 <script src="https://www.youtube.com/iframe_api" async></script>
 </body>
 </html>

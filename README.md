@@ -3,10 +3,9 @@
 A phone-first music player (audio only) that uses YouTube for its catalog. It runs as a static site on GitHub Pages, on your phone and your laptop. No account, no sign-in, no tokens. Your library stays on your own devices.
 
 - **YouTube search, audio only.** Search YouTube, see each upload's title, maker and length, and tap the one you want. Echo plays exactly that one, as audio. Nothing is recommended, suggested, swapped or queued by itself.
-- **Your playlists.** You make them. Playlists, Liked Songs and "Add to queue" play in order, then stop.
+- **Your playlists, nothing else.** You make them; they play in order, then stop. No liked songs, history or automatic lists.
+- **Downloads only when you ask.** Tap Download on a song and pick the playlist it goes in, or download a whole playlist. Downloaded songs play offline.
 - **Lyrics** from lrclib: time-synced lines that follow the song (tap one to jump there) when available, plain lyrics otherwise.
-- **Phone + laptop**: likes, history and playlists sync between devices. Your laptop downloads every song you like or play as MP3, and Echo on your phone copies them into its own storage, so they **play offline, instantly, even with the screen locked**.
-- **Library**: Liked Songs, playlists, Downloads (you can also import any audio/video file) and History. It also has backup and restore.
 
 ## Search
 
@@ -26,13 +25,13 @@ When you change a file later, increase the `?v=2` in `index.html` so phones load
 
 **Connect once, nothing to type.** On the laptop, open Echo at **http://127.0.0.1:8977** (the Echo icon on the desktop) → ⚙ Settings. The laptop uses that address instead of the public site because browsers don't let a public site talk to programs on the same computer. Scan the QR code with the phone's camera, open the link in Brave, then use Brave's menu → **Add to Home screen**. Always open Echo from that icon.
 
-- **Sync:** likes, playlists and history are the same on both devices, usually within seconds.
-- **Downloads:** the laptop downloads every song you like, add to a playlist, listen to, or tap Download on, as MP3 into **Music/Echo**. The phone copies them into Echo, so they play without internet and with the screen locked.
+- **Sync:** your playlists are the same on both devices, usually within seconds.
+- **Downloads:** when you tap Download, the laptop fetches the song as MP3 into **Music/Echo** and the phone copies it into Echo, so it plays without internet and with the screen locked.
 - **If the browser wipes Echo's data**, opening the home-screen icon brings everything back by itself.
 
-The laptop has to be on for new songs and sync. Copying songs needs both on the same Wi-Fi in most homes; likes and playlists sync from anywhere.
+The laptop has to be on for new songs and sync. Copying songs needs both on the same Wi-Fi in most homes; playlists sync from anywhere.
 
-**How it works.** Both devices hold one random key, made on the laptop and carried in the QR code. It sits after the `#` in the address, which browsers never send to a server. Likes and playlists go through a free public message relay (EMQX, with HiveMQ as backup), encrypted with that key (AES-256-GCM), so the relay can't read them. Songs go straight from laptop to phone over an encrypted WebRTC connection and never through a server. The code is in [`link.js`](link.js) and [`echo_laptop.py`](echo_laptop.py). Anyone with the QR code or that address can open your library, so don't share them.
+**How it works.** Both devices hold one random key, made on the laptop and carried in the QR code. It sits after the `#` in the address, which browsers never send to a server. Playlists go through a free public message relay (EMQX, with HiveMQ as backup), encrypted with that key (AES-256-GCM), so the relay can't read them. Songs go straight from laptop to phone over an encrypted WebRTC connection and never through a server. The code is in [`link.js`](link.js) and [`echo_laptop.py`](echo_laptop.py). Anyone with the QR code or that address can open your library, so don't share them.
 
 **Laptop setup** (already done on this laptop): `pip install yt-dlp aiortc cryptography paho-mqtt`, install ffmpeg, copy `echo_dl.py` and `echo_laptop.py` into `~/.echo/`, and run `echo_laptop.py` at login. The log is `~/.echo/laptop.log`.
 
