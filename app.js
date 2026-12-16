@@ -80,13 +80,17 @@ const PL = store.get('pl', {});                 // playlists
 const DLX = store.get('dlx', {});               // downloads index {id:{audio:size,video:size}}
 
 /* ───────────────────────── track metadata ───────────────────────── */
-const thumb = (id, q = 'mqdefault') => META[id]?.art || (String(id).startsWith('local:') ? 'icon.svg' : `https://i.ytimg.com/vi/${id}/${q}.jpg`);
+// No pictures anywhere: a song is its title, its maker and its length.
+const by = t => [t.artist, t.dur ? fmt(t.dur) : ''].filter(Boolean).join(' · ');
 function cleanChannel(c) { return String(c || '').replace(/\s*-\s*Topic$/i, '').replace(/\s*VEVO$/i, '').replace(/\s+(Official|Music|Official Channel)$/i, '').trim(); }
 function parseTitle(raw, ch) {
   let artist = cleanChannel(ch);
   let s = decode(String(raw || ''));
   s = s.replace(/\s*[\(\[【][^\)\]】]*(official|video|audio|lyric|visuali[sz]er|4k|\bhd\b|\bhq\b|remaster|\bmv\b|m\/v|full song|explicit|clip)[^\)\]】]*[\)\]】]/gi, '');
   s = s.replace(/\s*\|.*$/, '').replace(/\s*#\S+/g, '').trim();
+  const quoted = s.match(/^[^"“]{0,14}["“](.{2,60}?)["”]/); // "Tum Hi Ho" Aashiqui 2 Full Song With Lyrics → Tum Hi Ho
+  if (quoted) return { title: quoted[1].trim(), artist: artist || 'Unknown artist' };
+  s = s.replace(/^(lyrical|full (video|song|audio)|official|audio|video)\s*:\s*/i, '').replace(/\s*\b(full (video |audio )?song|full (video|audio)|(video|audio) song|with lyrics|lyrical|[48]k|hd)\b/gi, '').trim() || s;
   let title = s;
   const parts = s.split(/\s+[-–—~]\s+/);
   if (parts.length >= 2) {
@@ -206,7 +210,7 @@ async function loadCur(autoplay = true) {
     if (autoplay) yt.loadVideoById(t.id); else yt.cueVideoById(t.id);
     if (autoplay) setTimeout(() => { if (cur() === t && PS.src === 'yt') { let st; try { st = yt.getPlayerState(); } catch {} if (st !== 1 && st !== 3) { $('#tapHint').hidden = false; if (!$('#np').classList.contains('open')) openNP(); setMode('video', true); } } }, 3500);
   }
-  renderPlayer(); loadLyrics(t); setMediaSession(t); paintColor(t);
+  renderPlayer(); loadLyrics(t); setMediaSession(t);
 }
 async function pickLocal(t) {
   const d = DLX[t.id]; if (!d) return null;
@@ -256,7 +260,7 @@ function bumpRecent(id) { const r = store.get('recent', []).filter(x => x !== id
 function setMediaSession(t) {
   if (!('mediaSession' in navigator)) return;
   try {
-    navigator.mediaSession.metadata = new MediaMetadata({ title: t.title, artist: t.artist, album: PS.ctx || 'Echo', artwork: [{ src: thumb(t.id, 'hqdefault'), sizes: '480x360', type: 'image/jpeg' }] });
+    navigator.mediaSession.metadata = new MediaMetadata({ title: t.title, artist: t.artist, album: PS.ctx || 'Echo' });
     const h = { play, pause, nexttrack: () => next(true), previoustrack: prev, seekto: d => seekTo(d.seekTime), seekbackward: () => seekTo(curTime() - 10), seekforward: () => seekTo(curTime() + 10) };
     for (const [k, f] of Object.entries(h)) navigator.mediaSession.setActionHandler(k, f);
   } catch {}
@@ -289,8 +293,8 @@ function renderLike() {
 }
 function renderPlayer() {
   const t = cur(); $('#mini').hidden = !t; if (!t) return;
-  $('#miniArt').src = thumb(t.id); $('#miniTitle').textContent = t.title; $('#miniArtist').textContent = t.artist;
-  $('#npArt').src = thumb(t.id, 'hqdefault'); $('#npTitle').textContent = t.title; $('#npArtist').textContent = t.artist;
+  $('#miniTitle').textContent = t.title; $('#miniArtist').textContent = t.artist;
+  $('#npTitle').textContent = t.title; $('#npArtist').textContent = t.artist;
   $('#npCtx').textContent = PS.ctx || 'Echo';
   $('#np').classList.toggle('local', PS.src === 'local');
   $('#shuf').classList.toggle('on', PS.shuffle);
@@ -305,21 +309,6 @@ function setMode(m, temp) {
 }
 function openNP() { const np = $('#np'); if (np.classList.contains('open')) return; np.classList.add('open'); np.setAttribute('aria-hidden', 'false'); history.pushState({ np: 1 }, ''); }
 function closeNP(fromPop) { const np = $('#np'); if (!np.classList.contains('open')) return; np.classList.remove('open'); np.setAttribute('aria-hidden', 'true'); if (!fromPop && history.state && history.state.np) history.back(); }
-function paintColor(t) {
-  const img = new Image(); img.crossOrigin = 'anonymous';
-  img.onload = () => {
-    try {
-      const c = document.createElement('canvas'); c.width = c.height = 16; const x = c.getContext('2d'); x.drawImage(img, 0, 0, 16, 16);
-      const d = x.getImageData(0, 0, 16, 16).data; let r = 0, g = 0, b = 0, n = 0;
-      for (let i = 0; i < d.length; i += 4) { const s = Math.max(d[i], d[i + 1], d[i + 2]) - Math.min(d[i], d[i + 1], d[i + 2]); const w = 1 + s / 40; r += d[i] * w; g += d[i + 1] * w; b += d[i + 2] * w; n += w; }
-      r /= n; g /= n; b /= n; const L = 0.299 * r + 0.587 * g + 0.114 * b, k = L > 120 ? 120 / L : L < 50 ? 60 / Math.max(L, 1) : 1;
-      const col = `rgb(${Math.min(255, r * k) | 0},${Math.min(255, g * k) | 0},${Math.min(255, b * k) | 0})`;
-      document.documentElement.style.setProperty('--npc', col);
-      $('#lyr').style.setProperty('--lc', `rgb(${Math.min(255, r * k * .8) | 0},${Math.min(255, g * k * .8) | 0},${Math.min(255, b * k * .8) | 0})`);
-    } catch {}
-  };
-  img.src = thumb(t.id);
-}
 function toggleLike(t) {
   if (!t) return;
   if (likeSet.has(t.id)) { likeSet.delete(t.id); LIKES.splice(LIKES.indexOf(t.id), 1); toast('Removed from Liked Songs'); }
@@ -347,10 +336,13 @@ async function lrclib(t) {
   const title = cleanForSearch(t.title), artist = primaryArtist(t.artist);
   let j = null;
   try { const r = await fetch('https://lrclib.net/api/get?track_name=' + encodeURIComponent(title) + '&artist_name=' + encodeURIComponent(artist)); if (r.ok) j = await r.json(); } catch {}
-  if (!j || !(j.syncedLyrics || j.plainLyrics)) {
-    const r = await fetch('https://lrclib.net/api/search?q=' + encodeURIComponent(title + ' ' + artist));
-    const arr = r.ok ? await r.json() : [];
-    j = arr.find(x => x.syncedLyrics && norm(x.trackName).includes(norm(title))) || arr.find(x => x.plainLyrics && norm(x.trackName).includes(norm(title))) || null;
+  // the uploader is often a label ("T-Series"), so fall back to the title alone and let the length decide
+  const ok = x => (x.syncedLyrics || x.plainLyrics) && norm(x.trackName).includes(norm(title)), gap = x => Math.abs((x.duration || 0) - t.dur);
+  for (const q of [title + ' ' + artist, title]) {
+    if (j && (j.syncedLyrics || j.plainLyrics)) break;
+    const r = await fetch('https://lrclib.net/api/search?q=' + encodeURIComponent(q)), arr = (r.ok ? await r.json() : []).filter(ok);
+    const near = t.dur ? arr.filter(x => gap(x) <= 12).sort((a, b) => !!b.syncedLyrics - !!a.syncedLyrics || gap(a) - gap(b)) : [];
+    j = near[0] || (q === title ? null : arr.find(x => x.syncedLyrics) || arr[0]) || null;
   }
   const out = { at: Date.now(), synced: j && j.syncedLyrics ? parseLRC(j.syncedLyrics) : null, plain: j && j.plainLyrics ? j.plainLyrics.split('\n') : null };
   store.set(ck, out); return out;
@@ -593,7 +585,7 @@ function toast(msg, ms = 2600) {
 }
 function trackMenu(t, opts = {}) {
   const s = sheet(`<div class="grab"></div>
-    <div class="sh-head"><img src="${esc(thumb(t.id))}" alt=""><div><b>${esc(t.title)}</b><span>${esc(t.artist)}</span></div></div>
+    <div class="sh-head"><div><b>${esc(t.title)}</b><span>${esc(t.artist)}</span></div></div>
     <button class="mi" data-a="like">${ic(likeSet.has(t.id) ? 'heartF' : 'heart')}${likeSet.has(t.id) ? 'Remove from Liked Songs' : 'Add to Liked Songs'}</button>
     <button class="mi" data-a="pl">${ic('plus')}Add to playlist</button>
     ${opts.plId ? `<button class="mi" data-a="rmpl">${ic('x')}Remove from this playlist</button>` : ''}
@@ -635,7 +627,7 @@ function renderQueueSheet(s) {
   const t = cur();
   s.innerHTML = `<div class="grab"></div><h3>Queue</h3>` + (t ? `<p class="muted small">NOW PLAYING</p>${rowHTML(t, -1, true)}` : '') +
     `<p class="muted small" style="margin-top:14px">NEXT FROM: ${esc(PS.ctx || 'Queue')}</p>` +
-    PS.q.slice(PS.i + 1).map((x, k) => `<div class="row" data-qi="${PS.i + 1 + k}"><img src="${esc(thumb(x.id))}" alt="" loading="lazy"><div class="rm"><b>${esc(x.title)}</b><span>${esc(x.artist)}</span></div><button class="ib" data-rm="${PS.i + 1 + k}" aria-label="Remove">${ic('x')}</button></div>`).join('') +
+    PS.q.slice(PS.i + 1).map((x, k) => `<div class="row" data-qi="${PS.i + 1 + k}"><div class="rm"><b>${esc(x.title)}</b><span>${esc(by(x))}</span></div><button class="ib" data-rm="${PS.i + 1 + k}" aria-label="Remove">${ic('x')}</button></div>`).join('') +
     (PS.q.length - PS.i - 1 === 0 ? '<p class="muted small">Nothing queued. Use ⋯ → Add to queue on any song.</p>' : '');
 }
 
@@ -676,7 +668,7 @@ window.addEventListener('popstate', () => { if ($('#np').classList.contains('ope
 const V = $('#view');
 function rowHTML(t, i, noMenu) {
   const d = DLX[t.id];
-  return `<div class="row${cur() && cur().id === t.id ? ' cur' : ''}" data-id="${esc(t.id)}" data-i="${i}"><img src="${esc(thumb(t.id))}" alt="" loading="lazy"><div class="rm"><b>${esc(t.title)}</b><span>${d ? ic('dlDone') : ''}${esc(t.artist)}</span></div>${noMenu ? '' : `<button class="ib" data-menu="${i}" aria-label="More">${ic('more')}</button>`}</div>`;
+  return `<div class="row${cur() && cur().id === t.id ? ' cur' : ''}" data-id="${esc(t.id)}" data-i="${i}"><div class="rm"><b>${esc(t.title)}</b><span>${d ? ic('dlDone') : ''}${esc(by(t))}</span></div>${noMenu ? '' : `<button class="ib" data-menu="${i}" aria-label="More">${ic('more')}</button>`}</div>`;
 }
 function bindRows(root, tracks, ctx, ctxKey, opts = {}) {
   root.onclick = e => {
@@ -697,7 +689,7 @@ function viewSearch(q = '') {
   };
   // songs you already have: shown while you type, and offline
   const mine = s => { const w = s.split(/\s+/).map(norm).filter(Boolean); return w.length ? [...new Set([...Object.keys(DLX), ...LIKES, ...Object.values(PL).flatMap(p => p.ids || [])])].map(i => META[i]).filter(t => t && t.title && w.every(x => norm(t.title + ' ' + t.artist).includes(x))).slice(0, 5) : []; };
-  const pick = t => `<div class="row pick${cur() && cur().id === t.id ? ' cur' : ''}" data-id="${esc(t.id)}" data-i="@"><img src="${esc(`https://i.ytimg.com/vi/${t.id}/mqdefault.jpg`)}" alt="" loading="lazy"><div class="rm"><b>${esc(t.raw || t.title)}</b><span>${DLX[t.id] ? ic('dlDone') : ''}${esc([t.ch, t.dur ? fmt(t.dur) : '', t.views ? t.views + ' views' : ''].filter(Boolean).join(' · '))}</span></div><button class="ib" data-menu="@" aria-label="More">${ic('more')}</button></div>`;
+  const pick = t => rowHTML({ ...t, title: t.raw || t.title, artist: t.ch || t.artist }, '@').replace('class="row', 'class="row pick');
   let tok = 0;
   const lib = s => { const loc = mine(s); sr.innerHTML = (loc.length ? `<h3 class="sh">In your library</h3><div id="srl">${loc.map((t, i) => rowHTML(t, i)).join('')}</div>` : '') + '<div id="sra"></div>'; if (loc.length) bindRows($('#srl'), loc, 'Search', '', { single: true }); };
   const show = async s => {
@@ -721,7 +713,7 @@ function viewLibrary() {
     <div class="row" data-go="list/liked"><div class="cov liked-cov">${ic('heartF')}</div><div class="rm"><b>Liked Songs</b><span>Playlist · ${LIKES.length} songs</span></div></div>
     <div class="row" data-go="list/dl"><div class="cov dl-cov">${ic('dl')}</div><div class="rm"><b>Downloads</b><span>Available offline · ${nd} ${nd === 1 ? 'item' : 'items'}</span></div></div>
     <div class="row" data-go="list/recent"><div class="cov hist-cov">${ic('clock')}</div><div class="rm"><b>Recently played</b><span>History</span></div></div>
-    ${pls.map(([id, p]) => `<div class="row" data-go="list/pl:${esc(id)}">${p.ids[0] ? `<img src="${esc(thumb(p.ids[0]))}" alt="">` : `<div class="cov pl-cov">${ic('music')}</div>`}<div class="rm"><b>${esc(p.name)}</b><span>Playlist · ${p.ids.length} songs</span></div></div>`).join('')}
+    ${pls.map(([id, p]) => `<div class="row" data-go="list/pl:${esc(id)}"><div class="cov pl-cov">${ic('music')}</div><div class="rm"><b>${esc(p.name)}</b><span>Playlist · ${p.ids.length} songs</span></div></div>`).join('')}
     </div>${!PAIR && !ONLAP ? `<button class="note" id="lcon" style="width:100%;text-align:left"><b>Connect to your laptop</b><br>For downloads and sync. Once, no account.</button>` : ''}`;
   const lc = $('#lcon'); if (lc) lc.onclick = connectHelp;
   $('#gear').onclick = openSettings;
@@ -743,7 +735,7 @@ async function viewList(key) {
   if (!L) { V.innerHTML += '<p class="empty">This list doesn’t exist any more.</p>'; return; }
   const tracks = (await metas(L.ids)).filter(Boolean);
   if (route().arg !== key) return;
-  const cover = L.kind === 'liked' ? `<div class="liked-cov">${ic('heartF')}</div>` : L.kind === 'dl' ? `<div class="dl-cov">${ic('dl')}</div>` : tracks.length >= 4 ? `<div class="collage">${tracks.slice(0, 4).map(t => `<img src="${esc(thumb(t.id))}" alt="">`).join('')}</div>` : tracks[0] ? `<img src="${esc(thumb(tracks[0].id, 'hqdefault'))}" alt="">` : `<div class="pl-cov">${ic('music')}</div>`;
+  const cover = L.kind === 'liked' ? `<div class="liked-cov">${ic('heartF')}</div>` : L.kind === 'dl' ? `<div class="dl-cov">${ic('dl')}</div>` : `<div class="pl-cov">${ic('music')}</div>`;
   V.innerHTML = `<div class="lh" style="--hc:${esc(L.hc || '#3a3a3a')}"><button class="ib back" id="bk">${ic('back')}</button><div class="bigcov">${cover}</div>
     <div class="lh-info"><h2>${esc(L.title)}</h2><p>${esc(L.sub || '')}</p></div>
     <div class="lh-act">${L.kind === 'dl' ? `<button class="btn ghost" id="dlAll">Download all I've listened to</button><label class="ib" title="Import file">${ic('upload')}<input type="file" id="imp" accept="audio/*,video/*" multiple hidden></label>` : ''}${L.plId ? `<button class="ib" id="plDel" aria-label="Delete playlist">${ic('trash')}</button>` : ''}<span class="sp"></span>
@@ -769,7 +761,7 @@ function renderView() {
 
 /* ───────────────────────── wiring ───────────────────────── */
 $('#tabs').innerHTML = `<a href="#search" data-tab="search">${ic('search')}Search</a><a href="#library" data-tab="library">${ic('lib')}Your Library</a>`;
-$('#npClose').innerHTML = ic('down'); $('#npMore').innerHTML = ic('more');
+$('#npCover').innerHTML = ic('music'); $('#npClose').innerHTML = ic('down'); $('#npMore').innerHTML = ic('more');
 $('#prev').innerHTML = ic('prev'); $('#next').innerHTML = ic('next'); $('#shuf').innerHTML = ic('shuffle'); $('#rep').innerHTML = ic('repeat');
 $('#npShare').innerHTML = ic('share'); $('#npQueue').innerHTML = ic('queue'); $('#npDl').innerHTML = ic('dl');
 $('#mini').onclick = e => { if (e.target.closest('#miniPP')) { toggle(); return; } if (e.target.closest('#miniLike')) { toggleLike(cur()); return; } openNP(); };

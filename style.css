@@ -237,7 +237,14 @@ h3.sh{font-size:20px;margin:26px 0 12px;letter-spacing:-.2px}
 }
 .qr{width:220px;margin:14px auto;background:#fff;border-radius:10px;padding:6px}
 .qr svg{width:100%;height:auto;display:block}
-.row.pick{align-items:flex-start;padding:10px 0}
-.row.pick img{width:84px;height:48px}
+/* no thumbnails: title, maker, length */
+.row{min-height:56px}
+.row.pick{align-items:center;padding:10px 0;border-bottom:1px solid #ffffff12}
 .row.pick .rm b{white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;line-height:1.3}
-.row.pick .rm span{margin-top:3px;display:block}
+.row.pick .rm span{margin-top:3px}
+.mini-body{padding-left:14px}
+#npCover{position:absolute;inset:0;z-index:2;background:linear-gradient(135deg,#2c2c2c,#1b1b1b);display:flex;align-items:center;justify-content:center;color:#1ed760}
+#npCover svg{width:56px;height:56px}
+#np:not(.video) .np-media{aspect-ratio:auto;height:200px}
+#np.video #npCover{display:none}
+.np-meta h2{white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}

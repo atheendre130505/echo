@@ -2,7 +2,7 @@
 
 A phone-first music player (audio only) that uses YouTube for its catalog. It runs as a static site on GitHub Pages, on your phone and your laptop. No account, no sign-in, no tokens. Your library stays on your own devices.
 
-- **YouTube search, audio only.** Search YouTube, see each upload's full title, channel, length and views, and tap the one you want. Echo plays exactly that one, as audio. Nothing is recommended, suggested, swapped or queued by itself.
+- **YouTube search, audio only.** Search YouTube, see each upload's title, maker and length, and tap the one you want. Echo plays exactly that one, as audio. Nothing is recommended, suggested, swapped or queued by itself.
 - **Your playlists.** You make them. Playlists, Liked Songs and "Add to queue" play in order, then stop.
 - **Lyrics** from lrclib: time-synced lines that follow the song (tap one to jump there) when available, plain lyrics otherwise.
 - **Phone + laptop**: likes, history and playlists sync between devices. Your laptop downloads every song you like or play as MP3, and Echo on your phone copies them into its own storage, so they **play offline, instantly, even with the screen locked**.

@@ -11,14 +11,13 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon.svg">
-<link rel="stylesheet" href="style.css?v=14">
+<link rel="stylesheet" href="style.css?v=15">
 </head>
 <body>
 <main id="view"></main>
 
 <div id="mini" hidden>
   <div class="mini-body">
-    <img id="miniArt" alt="">
     <div class="mini-meta"><b id="miniTitle"></b><span id="miniArtist"></span></div>
     <button id="miniLike" class="ib" aria-label="Like"></button>
     <button id="miniPP" class="ib" aria-label="Play or pause"></button>
@@ -41,7 +40,7 @@
   <div class="np-media" id="npMedia">
     <div id="ytbox"><div id="yt"></div></div>
     <video id="lv" playsinline preload="auto"></video>
-    <img id="npArt" alt="">
+    <div id="npCover"></div>
     <div id="tapHint" hidden>Tap the video once to start playback</div>
   </div>
   <div class="np-meta">
@@ -74,8 +73,8 @@
 <div id="sheetWrap" hidden><div class="sheet-scrim"></div><div id="sheet" class="sheet"></div></div>
 <div id="toast" hidden></div>
 
-<script src="link.js?v=14"></script>
-<script src="app.js?v=14"></script>
+<script src="link.js?v=15"></script>
+<script src="app.js?v=15"></script>
 <script src="https://www.youtube.com/iframe_api" async></script>
 </body>
 </html>
