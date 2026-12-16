@@ -22,7 +22,7 @@ When you change a file later, increase the `?v=2` in `index.html` so phones load
 
 ## Phone + laptop: sync and offline songs
 
-**Connect once with a short code.** On the laptop, open Echo at **http://127.0.0.1:8977** (the Echo icon on the desktop) → ⚙ Settings. The laptop uses that address instead of the public site because browsers don't let a public site talk to programs on the same computer. It shows an 8-character code. On the phone, open Echo → ⚙ → **Connect** and type it, then use Brave's menu → **Add to Home screen**. Always open Echo from that icon.
+**Connect once with a short code.** On the laptop, open Echo at **http://localhost:8977** (the Echo icon on the desktop) → ⚙ Settings. The laptop uses that address instead of the public site because browsers don't let a public site talk to programs on the same computer. It shows an 8-character code. On the phone, open Echo → ⚙ → **Connect** and type it, then use Brave's menu → **Add to Home screen**. Always open Echo from that icon.
 
 - **Sync:** your playlists are the same on both devices, usually within seconds.
 - **Downloads:** when you tap Download, the laptop fetches the song as MP3 into **Music/Echo** and the phone copies it into Echo, so it plays without internet and with the screen locked.

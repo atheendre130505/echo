@@ -14,6 +14,7 @@ const store = {
   del(k) { try { localStorage.removeItem('echo:' + k); } catch {} },
   keys() { try { return Object.keys(localStorage).filter(k => k.startsWith('echo:')).map(k => k.slice(5)); } catch { return []; } }
 };
+if (location.hostname === '127.0.0.1') location.replace(location.href.replace('127.0.0.1', 'localhost')); // labels don't let their songs play on a bare IP address
 const pruneCache = () => store.keys().filter(k => /^(mix|gen|gly|chart|rr|ver|map|s|mv|yt|lrc):|^(home|lastSearch|bad)$/.test(k)).forEach(store.del); // left over from older versions
 const ta = document.createElement('textarea');
 const decode = s => { ta.innerHTML = s; return ta.value; };
