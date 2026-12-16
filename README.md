@@ -5,7 +5,6 @@ A phone-first music player (audio only) that uses YouTube for its catalog. It ru
 - **YouTube search, audio only.** Search YouTube, see each upload's title, maker and length, and tap the one you want. Echo plays exactly that one, as audio. Nothing is recommended, suggested, swapped or queued by itself.
 - **Your playlists, nothing else.** You make them; they play in order, then stop. No liked songs, history or automatic lists.
 - **Downloads only when you ask.** Tap Download on a song and pick the playlist it goes in, or download a whole playlist. Downloaded songs play offline.
-- **Lyrics** from lrclib: time-synced lines that follow the song (tap one to jump there) when available, plain lyrics otherwise.
 
 ## Search
 

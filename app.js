@@ -14,14 +14,7 @@ const store = {
   del(k) { try { localStorage.removeItem('echo:' + k); } catch {} },
   keys() { try { return Object.keys(localStorage).filter(k => k.startsWith('echo:')).map(k => k.slice(5)); } catch { return []; } }
 };
-function pruneCache(maxAge = 3 * DAY) {
-  for (const k of store.keys()) {
-    if (/^(mix|gen|gly|chart|rr|ver|map|s|mv|yt):|^(home|lastSearch|bad)$/.test(k)) { store.del(k); continue; } // left over from older versions
-    if (!/^lrc:/.test(k)) continue;
-    const age = /^lrc:/.test(k) ? 30 * DAY : maxAge;
-    const v = store.get(k); if (!v || !v.at || Date.now() - v.at > age) store.del(k);
-  }
-}
+const pruneCache = () => store.keys().filter(k => /^(mix|gen|gly|chart|rr|ver|map|s|mv|yt|lrc):|^(home|lastSearch|bad)$/.test(k)).forEach(store.del); // left over from older versions
 const ta = document.createElement('textarea');
 const decode = s => { ta.innerHTML = s; return ta.value; };
 const norm = s => String(s || '').toLowerCase().normalize('NFKD').replace(/[^\p{L}\p{N}]+/gu, '');
@@ -39,7 +32,7 @@ const P = {
   pause: ['f', 'M6.5 5h3.5v14H6.5zM14 5h3.5v14H14z'],
   next: ['f', 'M5.5 6l9 6-9 6zM16 6h2.5v12H16z'],
   prev: ['f', 'M18.5 6l-9 6 9 6zM5.5 6H8v12H5.5z'],
-  shuffle: ['s', 'M16 4h4v4M4 20L20 4M20 16v4h-4M14.5 14.5L20 20M4 4l5 5'],
+
   repeat: ['s', 'M17 2l3 3-3 3M3 11V9a4 4 0 014-4h13M7 22l-3-3 3-3M21 13v2a4 4 0 01-4 4H4'],
   heart: ['s', 'M12 20.5l-1.4-1.3C5.4 14.5 2 11.4 2 7.6 2 4.5 4.4 2 7.5 2c1.7 0 3.4.8 4.5 2.1C13.1 2.8 14.8 2 16.5 2 19.6 2 22 4.5 22 7.6c0 3.8-3.4 6.9-8.6 11.6z'],
   heartF: ['f', 'M12 20.5l-1.4-1.3C5.4 14.5 2 11.4 2 7.6 2 4.5 4.4 2 7.5 2c1.7 0 3.4.8 4.5 2.1C13.1 2.8 14.8 2 16.5 2 19.6 2 22 4.5 22 7.6c0 3.8-3.4 6.9-8.6 11.6z'],
@@ -49,7 +42,7 @@ const P = {
   dl: ['s', 'M12 3v12M7 10l5 5 5-5M5 21h14'],
   dlDone: ['f', 'M12 2a10 10 0 110 20 10 10 0 010-20zm-1 5v6.6l-2.3-2.3-1.4 1.4 4.7 4.7 4.7-4.7-1.4-1.4-2.3 2.3V7z'],
   queue: ['s', 'M3 6h13M3 12h13M3 18h8M16 15v6l5-3z'],
-  share: ['s', 'M4 12v8h16v-8M12 3v13M7 8l5-5 5 5'],
+
   gear: ['s', 'M12 15a3 3 0 100-6 3 3 0 000 6zM19.4 15a1.7 1.7 0 00.3 1.8l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.8-.3 1.7 1.7 0 00-1 1.5V21a2 2 0 11-4 0v-.1a1.7 1.7 0 00-1.1-1.5 1.7 1.7 0 00-1.8.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.3-1.8 1.7 1.7 0 00-1.5-1H3a2 2 0 110-4h.1a1.7 1.7 0 001.5-1.1 1.7 1.7 0 00-.3-1.8l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.8.3H9a1.7 1.7 0 001-1.5V3a2 2 0 114 0v.1a1.7 1.7 0 001 1.5 1.7 1.7 0 001.8-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.3 1.8V9a1.7 1.7 0 001.5 1H21a2 2 0 110 4h-.1a1.7 1.7 0 00-1.5 1z'],
   plus: ['s', 'M12 5v14M5 12h14'],
   radio: ['s', 'M12 14a2 2 0 100-4 2 2 0 000 4zM16.2 7.8a6 6 0 010 8.4M7.8 16.2a6 6 0 010-8.4M19 5a10 10 0 010 14M5 19A10 10 0 015 5'],
@@ -66,7 +59,7 @@ const P = {
 const ic = n => { const [k, d] = P[n]; return `<svg class="${k}" viewBox="0 0 24 24" aria-hidden="true"><path d="${d}"/></svg>`; };
 
 /* ───────────────────────── state ───────────────────────── */
-const S = Object.assign({ wifiOnly: true, preferLocal: true, mode: 'audio' }, store.get('settings', {}));
+const S = Object.assign({ wifiOnly: true, preferLocal: true }, store.get('settings', {}));
 for (const k of ['cobaltUrl', 'cobaltKey', 'dlVia', 'geniusToken', 'ytKey', 'autoplay', 'ghToken', 'autoDl']) delete S[k];
 // Settings are written to localStorage AND IndexedDB, and the browser is asked to keep storage persistent.
 const saveS = () => { store.set('settings', S); try { idb.kvSet('settings', JSON.parse(JSON.stringify(S))).catch(() => {}); navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch {} };
@@ -118,7 +111,7 @@ async function meta(id) {
   })().finally(() => delete metaInflight[id]);
 }
 const metas = ids => pool(ids, 6, meta).then(a => a.filter(Boolean));
-const primaryArtist = a => String(a || '').split(/\s*(?:,|&|\bx\b|\bfeat\.?|\bft\.?|\bwith\b|\band\b)\s*/i)[0].trim();
+
 
 
 
@@ -199,25 +192,22 @@ async function ytSearch(q) {
 
 /* ───────────────────────── playback ───────────────────────── */
 const lv = $('#lv');
-const PS = { q: [], i: -1, ctx: '', ctxKey: '', src: null, playing: false, shuffle: false, repeat: 0, logged: false, startT: 0, orig: null, url: null };
+const PS = { q: [], i: -1, ctx: '', ctxKey: '', src: null, playing: false, repeat: 0, logged: false, startT: 0, url: null };
 const cur = () => PS.q[PS.i] || null;
 function curTime() { if (PS.src === 'local') return lv.currentTime || 0; return yt.getCurrentTime(); }
 function curDur() { if (PS.src === 'local') return isFinite(lv.duration) ? lv.duration : 0; return yt.getDuration(); }
 function playQueue(tracks, i = 0, ctx = '', ctxKey = '') {
-  PS.q = tracks.filter(Boolean).slice(); PS.i = Math.max(0, Math.min(i, PS.q.length - 1)); PS.ctx = ctx; PS.ctxKey = ctxKey; PS.orig = null;
-  if (PS.shuffle) { const c = PS.q.splice(PS.i, 1)[0]; shuffleArr(PS.q); PS.q.unshift(c); PS.i = 0; }
+  PS.q = tracks.filter(Boolean).slice(); PS.i = Math.max(0, Math.min(i, PS.q.length - 1)); PS.ctx = ctx; PS.ctxKey = ctxKey;
   loadCur(true);
 }
-function shuffleArr(a) { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
 function dropCur(msg) { // this song can't be played: say so, carry on with your queue if there is one
   toast(msg, 4500); PS.q.splice(PS.i, 1);
   if (PS.i < PS.q.length) { loadCur(); return; }
-  PS.i = PS.q.length - 1; pause(); PS.src = null; PS.playing = false; $('#tapHint').hidden = true; setMode('audio'); renderPlayer(); renderPP(); if (cur()) loadLyrics(cur());
+  PS.i = PS.q.length - 1; pause(); PS.src = null; PS.playing = false; renderPlayer(); renderPP();
 }
 async function loadCur(autoplay = true) {
   const t = cur(); if (!t) return;
   PS.logged = false; PS.startT = Date.now();
-  $('#tapHint').hidden = true;
   const localKey = await pickLocal(t);
   if (PS.url) { URL.revokeObjectURL(PS.url); PS.url = null; }
   if (localKey) {
@@ -230,10 +220,10 @@ async function loadCur(autoplay = true) {
     PS.src = 'yt';
     yt.load(t.id, autoplay);
     const n = PS.loads = (PS.loads || 0) + 1, mine = () => n === PS.loads && cur() === t && PS.src === 'yt';
-    waitFor(() => yt.ready, 15000).then(() => autoplay && setTimeout(() => { const st = yt.getPlayerState(); if (mine() && st !== 1 && st !== 3) { $('#tapHint').hidden = false; if (!$('#np').classList.contains('open')) openNP(); setMode('video', true); } }, 3500),
+    waitFor(() => yt.ready, 15000).then(() => autoplay && setTimeout(() => { const st = yt.getPlayerState(); if (mine() && st !== 1 && st !== 3) toast('Tap ▶ to start'); }, 3500),
       () => mine() && toast("YouTube didn't answer. Check your connection, or turn Brave Shields off for Echo", 6000));
   }
-  renderPlayer(); loadLyrics(t); setMediaSession(t);
+  renderPlayer(); setMediaSession(t);
 }
 async function pickLocal(t) {
   const d = DLX[t.id]; if (!d) return null;
@@ -256,7 +246,7 @@ function seekTo(s) { if (PS.src === 'local') lv.currentTime = s; else yt.seekTo(
 function onYTState(e) {
   if (PS.src !== 'yt') return;
   if (e.data === 1) {
-    PS.playing = true; $('#tapHint').hidden = true;
+    PS.playing = true;
   }
   else if (e.data === 2 || e.data === -1 || e.data === 5) PS.playing = false;
   else if (e.data === 0) { PS.playing = false; onEnded(); }
@@ -288,7 +278,6 @@ setInterval(() => {
     $('#miniBar').style.width = pct + '%';
     if (!seeking) { $('#seek').value = d ? Math.round(c / d * 1000) : 0; $('#seek').style.setProperty('--p', pct + '%'); $('#tCur').textContent = fmt(c); }
     $('#tDur').textContent = fmt(d);
-    syncLyrics(c);
 
     if ('mediaSession' in navigator && d && PS.playing) try { navigator.mediaSession.setPositionState({ duration: d, position: Math.min(c, d), playbackRate: 1 }); } catch {}
     if (PS.src === 'yt' && yt.ready) { const st = yt.getPlayerState(), pl = st === 1 || st === 3; if (pl !== PS.playing) { PS.playing = pl; renderPP(); } }
@@ -309,74 +298,13 @@ function renderPlayer() {
   $('#npTitle').textContent = t.title; $('#npArtist').textContent = t.artist;
   $('#npCtx').textContent = PS.ctx || 'Echo';
   $('#np').classList.toggle('local', PS.src === 'local');
-  $('#shuf').classList.toggle('on', PS.shuffle);
+
   $('#rep').classList.toggle('on', PS.repeat > 0); $('#rep').classList.toggle('one', PS.repeat === 2);
   const d = DLX[t.id]; $('#npDl').innerHTML = ic(d ? 'dlDone' : 'dl'); $('#npDl').classList.toggle('on', !!d);
-  renderPP(); setMode(S.mode);
-}
-function setMode(m, temp) {
-  if (!temp) m = 'audio';   // audio-only app; video is shown only briefly when a phone needs one tap on the player to start
-  $('#np').classList.toggle('video', m === 'video');
-
+  renderPP();
 }
 function openNP() { const np = $('#np'); if (np.classList.contains('open')) return; np.classList.add('open'); np.setAttribute('aria-hidden', 'false'); history.pushState({ np: 1 }, ''); }
 function closeNP(fromPop) { const np = $('#np'); if (!np.classList.contains('open')) return; np.classList.remove('open'); np.setAttribute('aria-hidden', 'true'); if (!fromPop && history.state && history.state.np) history.back(); }
-/* ───────────────────────── lyrics ─────────────────────────
-   From lrclib.net (free, no key): time-synced lines that follow the song when
-   available (tap a line to jump there), plain lyrics otherwise. */
-const LY = { id: null, synced: null, plain: null, status: 'loading' };
-const cleanForSearch = s => String(s).replace(/\s*[\(\[].*?[\)\]]/g, '').replace(/^(lyrical|full (video|song|audio)|official)\s*:\s*/i, '').replace(/\s+(ft|feat|featuring)\.?\s.*$/i, '').replace(/["“”]/g, '').trim();
-async function loadLyrics(t) {
-  Object.assign(LY, { id: t.id, synced: null, plain: null, status: 'loading' }); renderLyrics();
-  if (String(t.id).startsWith('local:')) { LY.status = 'none'; renderLyrics(); return; }
-  const id = t.id;
-  try { const r = await lrclib(t); if (LY.id !== id) return; LY.synced = r.synced; LY.plain = r.plain; LY.status = r.synced || r.plain ? 'ok' : 'none'; }
-  catch { if (LY.id !== id) return; LY.status = 'none'; }
-  renderLyrics();
-}
-async function lrclib(t) {
-  const ck = 'lrc:' + t.id, c = store.get(ck);
-  if (c && Date.now() - c.at < 30 * DAY) return c;
-  const title = cleanForSearch(t.title), artist = primaryArtist(t.artist);
-  let j = null;
-  try { const r = await fetch('https://lrclib.net/api/get?track_name=' + encodeURIComponent(title) + '&artist_name=' + encodeURIComponent(artist)); if (r.ok) j = await r.json(); } catch {}
-  // the uploader is often a label ("T-Series"), so fall back to the title alone and let the length decide
-  const ok = x => (x.syncedLyrics || x.plainLyrics) && norm(x.trackName).includes(norm(title)), gap = x => Math.abs((x.duration || 0) - t.dur);
-  for (const q of [title + ' ' + artist, title]) {
-    if (j && (j.syncedLyrics || j.plainLyrics)) break;
-    const r = await fetch('https://lrclib.net/api/search?q=' + encodeURIComponent(q)), arr = (r.ok ? await r.json() : []).filter(ok);
-    const near = t.dur ? arr.filter(x => gap(x) <= 12).sort((a, b) => !!b.syncedLyrics - !!a.syncedLyrics || gap(a) - gap(b)) : [];
-    j = near[0] || (q === title ? null : arr.find(x => x.syncedLyrics) || arr[0]) || null;
-  }
-  const out = { at: Date.now(), synced: j && j.syncedLyrics ? parseLRC(j.syncedLyrics) : null, plain: j && j.plainLyrics ? j.plainLyrics.split('\n') : null };
-  store.set(ck, out); return out;
-}
-function parseLRC(s) {
-  const out = [];
-  for (const line of s.split('\n')) { const m = [...line.matchAll(/\[(\d+):(\d+(?:\.\d+)?)\]/g)]; const txt = line.replace(/\[[^\]]*\]/g, '').trim(); for (const x of m) out.push({ t: +x[1] * 60 + +x[2], s: txt }); }
-  return out.sort((a, b) => a.t - b.t);
-}
-function renderLyrics() {
-  const b = $('#lyrBody'); b.className = 'lyr-body';
-  if (LY.status === 'loading') { b.innerHTML = '<span class="ln" style="opacity:.6">Loading…</span>'; return; }
-  if (LY.synced && LY.synced.length) {
-    b.innerHTML = LY.synced.map((l, i) => `<span class="sy" data-i="${i}" data-t="${l.t}">${esc(l.s) || '♪'}</span>`).join('') + '<span class="src">Lyrics: lrclib.net · tap a line to jump there</span>';
-    $$('.sy', b).forEach(x => x.onclick = () => seekTo(+x.dataset.t));
-    lastSy = -1; syncLyrics(curTime(), true);
-  } else if (LY.plain) {
-    b.innerHTML = LY.plain.map(l => l.trim() ? `<span class="ln">${esc(l)}</span>` : '<span class="ln">&nbsp;</span>').join('') + '<span class="src">Lyrics: lrclib.net</span>';
-  } else b.innerHTML = '<span class="ln" style="opacity:.7">No lyrics found for this song.</span>';
-}
-let lastSy = -1;
-function syncLyrics(t, force) {
-  if (!LY.synced || !LY.synced.length) return;
-  let k = -1; for (let i = 0; i < LY.synced.length; i++) { if (LY.synced[i].t <= t + 0.25) k = i; else break; }
-  if (k === lastSy && !force) return; lastSy = k;
-  $$('#lyrBody .sy').forEach((el, i) => { el.classList.toggle('now', i === k); el.classList.toggle('past', i < k); });
-  const el = $(`#lyrBody .sy[data-i="${k}"]`), np = $('#np');
-  if (el && np.classList.contains('open')) { const r = el.getBoundingClientRect(); if (r.top < 80 || r.bottom > innerHeight - 120) np.scrollBy({ top: r.top - innerHeight * 0.4, behavior: 'smooth' }); }
-}
-
 /* ───────────────────────── sync: phone ⇄ laptop ─────────────────────────
    No account and no token. The laptop service (echo_laptop.py) keeps the shared
    copy of playlists and the list of songs to download. Echo in the laptop's own browser talks to
@@ -564,7 +492,7 @@ function trackMenu(t, opts = {}) {
     <button class="mi" data-a="queue">${ic('queue')}Add to queue</button>
     ${DLX[t.id] ? '' : `<button class="mi" data-a="dla">${ic('dl')}Download</button>`}
     ${DLX[t.id] ? `<button class="mi" data-a="rmdl">${ic('trash')}Remove download</button>` : ''}
-    ${String(t.id).startsWith('local:') ? '' : `<button class="mi" data-a="share">${ic('share')}Share</button><a class="mi" href="https://www.youtube.com/watch?v=${esc(t.id)}" target="_blank" rel="noopener">${ic('yt')}Open on YouTube</a>`}`);
+    ${String(t.id).startsWith('local:') ? '' : `<a class="mi" href="https://www.youtube.com/watch?v=${esc(t.id)}" target="_blank" rel="noopener">${ic('yt')}Open on YouTube</a>`}`);
   s.onclick = async e => {
     const b = e.target.closest('[data-a]'); if (!b) return; const a = b.dataset.a; closeSheet();
     if (a === 'pl') addToPlaylist(t);
@@ -573,10 +501,9 @@ function trackMenu(t, opts = {}) {
     else if (a === 'queue') { if (!cur()) playQueue([t], 0, 'Queue'); else { PS.q.push(t); toast('Added to queue'); } }
     else if (a === 'dla') download(t);
     else if (a === 'rmdl') removeLocal(t.id);
-    else if (a === 'share') shareTrack(t);
   };
 }
-function shareTrack(t) { const url = 'https://www.youtube.com/watch?v=' + t.id; if (navigator.share) navigator.share({ title: t.title + ' — ' + t.artist, url }).catch(() => {}); else navigator.clipboard.writeText(url).then(() => toast('Link copied')); }
+
 function addToPlaylist(t, then) {
   const items = Object.entries(PL).filter(([, p]) => !p.del).sort((a, b) => b[1].at - a[1].at);
   const s = sheet(`<div class="grab"></div><h3>${then ? 'Download into which playlist?' : 'Add to playlist'}</h3><button class="mi" data-new="1">${ic('plus')}New playlist</button>` + items.map(([id, p]) => `<button class="mi" data-id="${esc(id)}">${ic('music')}${esc(p.name)} <span class="muted small">· ${p.ids.length}</span></button>`).join(''));
@@ -701,11 +628,10 @@ async function viewList(key) {
   V.innerHTML = `<div class="lh" style="--hc:${esc(L.hc || '#3a3a3a')}"><button class="ib back" id="bk">${ic('back')}</button><div class="bigcov">${cover}</div>
     <div class="lh-info"><h2>${esc(L.title)}</h2><p>${esc(L.sub || '')}</p></div>
     <div class="lh-act">${tracks.length ? `<button class="ib${tracks.every(t => DLX[t.id]) ? ' on' : ''}" id="dlAll" aria-label="Download playlist">${ic(tracks.every(t => DLX[t.id]) ? 'dlDone' : 'dl')}</button>` : ''}${L.plId ? `<button class="ib" id="plDel" aria-label="Delete playlist">${ic('trash')}</button>` : ''}<span class="sp"></span>
-      <button class="ib${PS.shuffle ? ' on' : ''}" id="lShuf" aria-label="Shuffle">${ic('shuffle')}</button><button class="playbig" id="lPlay" aria-label="Play">${ic('play')}</button></div></div>
+      <button class="playbig" id="lPlay" aria-label="Play">${ic('play')}</button></div></div>
     <div id="lt">${tracks.length ? tracks.map((t, i) => rowHTML(t, i)).join('') : `<p class="empty">${L.plId ? 'Empty playlist — add songs with ⋯ → Add to playlist.' : 'Nothing here yet.'}</p>`}</div>`;
   $('#bk').onclick = () => history.length > 1 ? history.back() : go('library');
   $('#lPlay').onclick = () => tracks.length && playQueue(tracks, 0, L.title, key);
-  $('#lShuf').onclick = () => { PS.shuffle = !PS.shuffle; $('#lShuf').classList.toggle('on', PS.shuffle); renderPlayer(); if (PS.shuffle && tracks.length) playQueue(tracks, Math.floor(Math.random() * tracks.length), L.title, key); };
   bindRows($('#lt'), tracks, L.title, key, { plId: L.plId });
   const da = $('#dlAll'); if (da) da.onclick = () => downloadAll(tracks);
   const pd = $('#plDel'); if (pd) pd.onclick = () => { if (confirm('Delete “' + L.title + '”?')) { PL[L.plId] = { name: L.title, ids: [], at: Date.now(), del: true }; store.set('pl', PL); tidy(L.ids); scheduleSync(); go('library'); } };
@@ -722,30 +648,24 @@ function renderView() {
 
 /* ───────────────────────── wiring ───────────────────────── */
 $('#tabs').innerHTML = `<a href="#search" data-tab="search">${ic('search')}Search</a><a href="#library" data-tab="library">${ic('lib')}Playlists</a>`;
-$('#npAdd').innerHTML = $('#miniAdd').innerHTML = ic('plus'); $('#npCover').innerHTML = ic('music'); $('#npClose').innerHTML = ic('down'); $('#npMore').innerHTML = ic('more');
-$('#prev').innerHTML = ic('prev'); $('#next').innerHTML = ic('next'); $('#shuf').innerHTML = ic('shuffle'); $('#rep').innerHTML = ic('repeat');
-$('#npShare').innerHTML = ic('share'); $('#npQueue').innerHTML = ic('queue'); $('#npDl').innerHTML = ic('dl');
+$('#npAdd').innerHTML = $('#miniAdd').innerHTML = ic('plus'); $('#npClose').innerHTML = ic('down'); $('#npMore').innerHTML = ic('more');
+$('#prev').innerHTML = ic('prev'); $('#next').innerHTML = ic('next'); $('#rep').innerHTML = ic('repeat');
+$('#npQueue').innerHTML = ic('queue'); $('#npDl').innerHTML = ic('dl');
 $('#mini').onclick = e => { if (e.target.closest('#miniPP')) { toggle(); return; } if (e.target.closest('#miniAdd')) { if (cur()) addToPlaylist(cur()); return; } openNP(); };
 $('#npClose').onclick = () => closeNP();
 $('#npMore').onclick = () => cur() && trackMenu(cur());
 $('#pp').onclick = toggle; $('#next').onclick = () => next(true); $('#prev').onclick = prev;
-$('#shuf').onclick = () => {
-  PS.shuffle = !PS.shuffle;
-  if (PS.shuffle) { PS.orig = PS.q.slice(); const rest = PS.q.splice(PS.i + 1); PS.q.push(...shuffleArr(rest)); }
-  else if (PS.orig) { const c = cur(); PS.q = PS.orig; PS.i = Math.max(0, PS.q.findIndex(x => x.id === c.id)); PS.orig = null; }
-  renderPlayer();
-};
 $('#rep').onclick = () => { PS.repeat = (PS.repeat + 1) % 3; renderPlayer(); toast(['Repeat off', 'Repeat all', 'Repeat one'][PS.repeat], 1200); };
 $('#npAdd').onclick = () => cur() && addToPlaylist(cur());
 $('#npDl').onclick = () => { const t = cur(); if (!t) return; if (String(t.id).startsWith('local:')) { toast('Already on your device'); return; } if (DLX[t.id]) { const sh = sheet(`<div class="grab"></div><h3>Downloaded</h3><button class="mi" data-k="rm">${ic('trash')}Remove download</button>`); sh.onclick = e => { if (e.target.closest('[data-k]')) { closeSheet(); removeLocal(t.id); } }; return; } download(t); };
-$('#npShare').onclick = () => cur() && shareTrack(cur());
+
 $('#npQueue').onclick = openQueue;
 const seek = $('#seek');
 seek.addEventListener('input', () => { seeking = true; const d = curDur(); $('#tCur').textContent = fmt(seek.value / 1000 * d); seek.style.setProperty('--p', seek.value / 10 + '%'); });
 seek.addEventListener('change', () => { seekTo(seek.value / 1000 * curDur()); seeking = false; });
 document.addEventListener('keydown', e => { if (e.target.matches('input')) return; if (e.code === 'Space') { e.preventDefault(); toggle(); } if (e.key === 'Escape') { closeSheet(); closeNP(); } });
 // swipe down on the player header to close
-(() => { let y0 = null; const np = $('#np'); np.addEventListener('touchstart', e => { y0 = np.scrollTop <= 0 && !e.target.closest('#seek,.np-media') ? e.touches[0].clientY : null; }, { passive: true }); np.addEventListener('touchend', e => { if (y0 != null && e.changedTouches[0].clientY - y0 > 110) closeNP(); y0 = null; }, { passive: true }); })();
+(() => { let y0 = null; const np = $('#np'); np.addEventListener('touchstart', e => { y0 = np.scrollTop <= 0 && !e.target.closest('#seek') ? e.touches[0].clientY : null; }, { passive: true }); np.addEventListener('touchend', e => { if (y0 != null && e.changedTouches[0].clientY - y0 > 110) closeNP(); y0 = null; }, { passive: true }); })();
 
 pruneCache();
 if (!store.get('v3')) { // older versions liked, logged and downloaded on their own: start clean, keep playlists
@@ -756,7 +676,6 @@ LAP.failed = LAP.failed || [];
 idb.kvGet('settings').then(saved => { if (saved && !localStorage.getItem('echo:settings')) { Object.assign(S, saved); delete S.ghToken; } saveS(); }).catch(() => {});
 for (const k of ['syncGist', 'inboxStore', 'laptop', 'helperSeen', 'pullNoted']) store.del(k);
 renderView();
-renderLyrics();
 // sync on start, every 3 minutes while open, and when you come back to the app
 if (ONLAP_PAGE && location.hash === '#connect') { history.replaceState(null, '', '#library'); renderView(); setTimeout(openSettings, 300); }
 setTimeout(syncNow, 800); setInterval(() => { if (!document.hidden || PS.playing) syncNow(); }, 3 * 60e3);

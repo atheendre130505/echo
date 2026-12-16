@@ -117,26 +117,10 @@ h3.sh{font-size:20px;margin:26px 0 12px;letter-spacing:-.2px}
 .np-ctx{text-align:center;min-width:0;flex:1}
 .np-ctx small{display:block;font-size:10px;letter-spacing:1px;color:var(--tx2)}
 .np-ctx b{display:block;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.np-media{margin-top:18px;width:100%;aspect-ratio:1/1;border-radius:8px;overflow:hidden;background:#000;box-shadow:0 10px 40px rgba(0,0,0,.45);transition:aspect-ratio .25s}
-#np.video .np-media{aspect-ratio:16/9}
-#ytbox,#lv,#npArt{position:absolute;inset:0;width:100%;height:100%}
-#ytbox iframe{width:100%;height:100%;border:0}
-#npArt{object-fit:cover;z-index:2;background:#333}
-#lv{object-fit:contain;background:#000;z-index:1;display:none}
-#np.local #lv{display:block}
-#np.local #ytbox{visibility:hidden}
-#np.video #npArt{display:none}
-#np.video.local #lv{z-index:3}
-#tapHint{position:absolute;left:8px;right:8px;bottom:8px;z-index:4;background:rgba(0,0,0,.75);border-radius:6px;padding:6px 10px;font-size:12px;text-align:center;pointer-events:none}
-.np-mode{display:flex;justify-content:center;gap:4px;margin-top:12px}
-.np-mode button{padding:5px 16px;border-radius:999px;font-size:13px;font-weight:700;background:#ffffff1a;color:var(--tx2)}
-.np-mode button.on{background:#fff;color:#000}
 .np-meta{display:flex;align-items:center;gap:8px;margin-top:18px}
 .np-meta-t{flex:1;min-width:0}
 .np-meta h2{margin:0;font-size:22px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .np-meta p{margin:2px 0 0;color:var(--tx2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#npLike{color:#fff}
-#npLike.on{color:var(--acc)}
 .np-prog{margin-top:12px}
 #seek{width:100%;-webkit-appearance:none;appearance:none;height:4px;border-radius:2px;background:linear-gradient(#fff,#fff) 0/var(--p,0%) 100% no-repeat,#ffffff40;outline:0;margin:8px 0}
 #seek::-webkit-slider-thumb{-webkit-appearance:none;width:13px;height:13px;border-radius:50%;background:#fff}
@@ -152,20 +136,6 @@ h3.sh{font-size:20px;margin:26px 0 12px;letter-spacing:-.2px}
 .np-actions{display:flex;justify-content:space-between;margin-top:14px}
 .np-actions .ib{color:var(--tx2)}
 .np-actions .ib.on{color:var(--acc)}
-.lyr{margin-top:22px;background:var(--lc,#5a3a2a);border-radius:10px;padding:14px 16px 18px;min-height:160px}
-.lyr-tabs{display:flex;gap:6px;margin-bottom:12px}
-.lyr-tabs button{padding:5px 12px;border-radius:999px;font-size:13px;font-weight:700;background:#0003}
-.lyr-tabs button.on{background:#fff;color:#000}
-.lyr-body{font-size:19px;font-weight:700;line-height:1.45}
-.lyr-body .ln{display:block;padding:2px 0}
-.lyr-body .sec{display:block;font-size:13px;font-weight:700;color:#ffffffa0;margin-top:14px;text-transform:uppercase;letter-spacing:.5px}
-.lyr-body .ann{background:#ffffff26;border-radius:3px;cursor:pointer;box-decoration-break:clone;-webkit-box-decoration-break:clone;padding:0 2px}
-.lyr-body .sy{display:block;color:#00000080;padding:3px 0;transition:color .2s;cursor:pointer}
-.lyr-body .sy.past{color:#ffffffb0}
-.lyr-body .sy.now{color:#fff}
-.lyr-body.sm{font-size:14px;font-weight:500;line-height:1.55}
-.lyr-body .src{display:block;margin-top:16px;font-size:12px;font-weight:500;color:#ffffffa0}
-.lyr-body .src a{text-decoration:underline}
 .mean h4{margin:0 0 6px;font-size:15px}
 .mean p{margin:0 0 12px;white-space:pre-wrap}
 .mean .fr{font-weight:700;font-style:italic;border-left:3px solid #fff8;padding-left:8px;margin:14px 0 4px}
@@ -202,7 +172,6 @@ h3.sh{font-size:20px;margin:26px 0 12px;letter-spacing:-.2px}
 /* hidden fetcher player: must stay rendered for the API to work */
 #ytfWrap{position:fixed;left:-400px;top:0;width:200px;height:200px;opacity:0;pointer-events:none;overflow:hidden}
 /* YouTube hq thumbnails are 4:3 with letterbox bars — zoom past them */
-#npArt[src*="hqdefault"],.lh .bigcov>img[src*="hqdefault"]{transform:scale(1.34)}
 #np>.np-bg{position:absolute;max-width:none;margin:0}
 .genre-cov{display:flex;flex-direction:column;justify-content:flex-end;padding:12px;font-weight:800;font-size:20px;line-height:1.1}
 .genre-cov small{font-size:12px;font-weight:600;opacity:.85;margin-top:4px}
@@ -210,9 +179,6 @@ h3.sh{font-size:20px;margin:26px 0 12px;letter-spacing:-.2px}
 .steps li{margin:8px 0}
 .steps a{color:var(--acc)}
 .steps pre{background:#111;border:1px solid #444;border-radius:6px;padding:10px;white-space:pre-wrap;word-break:break-all;font-size:12px;color:#fff;margin:8px 0}
-/* audio-only: the Song/Video switch is gone */
-#npMode{display:none}
-.lyr-h{margin:0 0 12px;font-size:16px}
 
 /* laptop / desktop: use the width */
 @media (min-width: 900px){
@@ -242,8 +208,13 @@ h3.sh{font-size:20px;margin:26px 0 12px;letter-spacing:-.2px}
 .row.pick .rm b{white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;line-height:1.3}
 .row.pick .rm span{margin-top:3px}
 .mini-body{padding-left:14px}
-#npCover{position:absolute;inset:0;z-index:2;background:linear-gradient(135deg,#2c2c2c,#1b1b1b);display:flex;align-items:center;justify-content:center;color:#1ed760}
-#npCover svg{width:56px;height:56px}
-#np:not(.video) .np-media{aspect-ratio:auto;height:200px}
-#np.video #npCover{display:none}
 .np-meta h2{white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+/* the player is sound only */
+#sound{position:fixed;left:0;bottom:0;width:200px;height:200px;opacity:0;pointer-events:none;z-index:-1;overflow:hidden}
+#sound iframe{width:200px;height:200px;border:0}
+#np .np-meta{width:100%;margin-top:26vh}
+.np-prog,.np-ctrl,.np-actions{width:100%}
+.np-ctrl{justify-content:center;gap:34px;margin-top:20px}
+.np-ctrl .ib.one::after,.np-actions .ib.one::after{content:"1";position:absolute;font-size:9px;font-weight:800;top:9px;right:7px}
+.np-actions .ib.one{position:relative}
+.np-actions{margin-top:28px}

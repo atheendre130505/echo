@@ -11,7 +11,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon.svg">
-<link rel="stylesheet" href="style.css?v=18">
+<link rel="stylesheet" href="style.css?v=19">
 </head>
 <body>
 <main id="view"></main>
@@ -37,12 +37,6 @@
     <div class="np-ctx"><small>PLAYING FROM</small><b id="npCtx">Echo</b></div>
     <button id="npMore" class="ib" aria-label="More"></button>
   </header>
-  <div class="np-media" id="npMedia">
-    <div id="ytbox"><div id="yt"></div></div>
-    <video id="lv" playsinline preload="auto"></video>
-    <div id="npCover"></div>
-    <div id="tapHint" hidden>Tap the video once to start playback</div>
-  </div>
   <div class="np-meta">
     <div class="np-meta-t"><h2 id="npTitle"></h2><p id="npArtist"></p></div>
     <button id="npAdd" class="ib" aria-label="Add to playlist"></button>
@@ -52,28 +46,25 @@
     <div class="times"><span id="tCur">0:00</span><span id="tDur">0:00</span></div>
   </div>
   <div class="np-ctrl">
-    <button id="shuf" class="ib" aria-label="Shuffle"></button>
     <button id="prev" class="ib lg" aria-label="Previous"></button>
     <button id="pp" class="pp" aria-label="Play or pause"></button>
     <button id="next" class="ib lg" aria-label="Next"></button>
-    <button id="rep" class="ib" aria-label="Repeat"></button>
   </div>
   <div class="np-actions">
     <button id="npDl" class="ib" aria-label="Download"></button>
-    <button id="npShare" class="ib" aria-label="Share"></button>
+    <button id="rep" class="ib" aria-label="Repeat"></button>
     <button id="npQueue" class="ib" aria-label="Queue"></button>
-  </div>
-  <div class="lyr" id="lyr">
-    <h4 class="lyr-h">Lyrics</h4>
-    <div id="lyrBody" class="lyr-body"></div>
   </div>
   <div class="np-pad"></div>
 </section>
 
+<!-- sound only: these play, but are never shown -->
+<div id="sound" aria-hidden="true"><div id="yt"></div><audio id="lv" preload="auto"></audio></div>
+
 <div id="sheetWrap" hidden><div class="sheet-scrim"></div><div id="sheet" class="sheet"></div></div>
 <div id="toast" hidden></div>
 
-<script src="link.js?v=18"></script>
-<script src="app.js?v=18"></script>
+<script src="link.js?v=19"></script>
+<script src="app.js?v=19"></script>
 </body>
 </html>
