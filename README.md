@@ -2,27 +2,15 @@
 
 A phone-first music player (audio only) that uses YouTube for its catalog. It runs as a static site on GitHub Pages, on your phone and your laptop. No account, no sign-in, no tokens. Your library stays on your own devices.
 
-- **Search, tap, play.** You search, Echo plays exactly that song. Nothing is recommended, suggested or queued by itself.
-- **The right upload, always.** Only official studio audio or the official music video is ever played (see below).
+- **YouTube search, audio only.** Search YouTube, see each upload's full title, channel, length and views, and tap the one you want. Echo plays exactly that one, as audio. Nothing is recommended, suggested, swapped or queued by itself.
 - **Your playlists.** You make them. Playlists, Liked Songs and "Add to queue" play in order, then stop.
 - **Lyrics** from lrclib: time-synced lines that follow the song (tap one to jump there) when available, plain lyrics otherwise.
 - **Phone + laptop**: likes, history and playlists sync between devices. Your laptop downloads every song you like or play as MP3, and Echo on your phone copies them into its own storage, so they **play offline, instantly, even with the screen locked**.
 - **Library**: Liked Songs, playlists, Downloads (you can also import any audio/video file) and History. It also has backup and restore.
 
-## How Echo picks the right video
+## Search
 
-Search runs on Apple Music's catalog, so every result is a real released song with its exact title, singers, film or album, and length. When you play one, [`match.js`](match.js) finds its YouTube upload and accepts only:
-
-- **Official studio audio**: exactly the song's title and, when known, its exact length (within about 4 seconds).
-- **The official music video**: on the artist's or the label's own channel, naming the song plus its singer or film, with a length that fits.
-
-Labels sometimes title uploads in Hindi or other Indian scripts. Those count only on the label's own channel with the exact length.
-
-Lyric channels, re-uploads, covers, live takes, remixes you didn't ask for, making-of clips, teasers and short cuts are refused. If no official upload is found, Echo says so instead of playing something else. If an upload turns out to have the wrong length or can't be played, Echo switches to the next official one. **⋯ → Wrong song? Find the right one** does the same on request. Either way your likes and playlists are updated too.
-
-The rules are tested on real YouTube results: `node --test tests/match.test.mjs`.
-
-[`data/songs.tsv`](data/songs.tsv) is a list of songs with likely YouTube IDs that makes most songs start faster. Every entry is checked against YouTube's own title and channel before it's used. [`dataset/build.py`](dataset/build.py) refreshes it every Monday through a GitHub Action.
+When your laptop is on, it does the YouTube search (about 1-2 seconds). Otherwise Echo uses the free Jina reader (r.jina.ai), which takes about 5 seconds and allows about 20 searches a minute. While you type, songs you already have show up first, offline too.
 
 ## Put it on GitHub Pages
 
@@ -58,6 +46,6 @@ The laptop has to be on for new songs and sync. Copying songs needs both on the 
 
 ## Limits
 
-- Some official videos have playback outside YouTube turned off. Echo tries the next official upload; if there is none, that song can't be streamed.
+- Some uploads can't be played outside YouTube. Pick another one, or use Download: the laptop can still fetch those.
 - Downloading from YouTube is against YouTube's Terms of Service. Use it for your own personal listening.
 - Echo is not affiliated with YouTube or Spotify.

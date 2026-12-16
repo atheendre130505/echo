@@ -16,15 +16,15 @@ const store = {
 };
 function pruneCache(maxAge = 3 * DAY) {
   for (const k of store.keys()) {
-    if (/^(mix|gen|gly|chart|rr|ver|map|s):|^(home|lastSearch)$/.test(k)) { store.del(k); continue; } // left over from older versions
-    if (!/^(yt|lrc):/.test(k)) continue;
+    if (/^(mix|gen|gly|chart|rr|ver|map|s|mv|yt):|^(home|lastSearch|bad)$/.test(k)) { store.del(k); continue; } // left over from older versions
+    if (!/^lrc:/.test(k)) continue;
     const age = /^lrc:/.test(k) ? 30 * DAY : maxAge;
     const v = store.get(k); if (!v || !v.at || Date.now() - v.at > age) store.del(k);
   }
 }
 const ta = document.createElement('textarea');
 const decode = s => { ta.innerHTML = s; return ta.value; };
-const norm = Match.norm; // same normalisation as the matcher
+const norm = s => String(s || '').toLowerCase().normalize('NFKD').replace(/[^\p{L}\p{N}]+/gu, '');
 const fmt = s => { s = Math.max(0, Math.floor(s || 0)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
 function waitFor(fn, ms = 10000) { return new Promise((res, rej) => { const t0 = Date.now(); (function chk() { if (fn()) return res(); if (Date.now() - t0 > ms) return rej(new Error('timeout')); setTimeout(chk, 100); })(); }); }
 const dayKey = () => new Date().toISOString().slice(0, 10);
@@ -71,7 +71,8 @@ for (const k of ['cobaltUrl', 'cobaltKey', 'dlVia', 'geniusToken', 'ytKey', 'aut
 // Settings are written to localStorage AND IndexedDB, and the browser is asked to keep storage persistent.
 const saveS = () => { store.set('settings', S); try { idb.kvSet('settings', JSON.parse(JSON.stringify(S))).catch(() => {}); navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch {} };
 const META = store.get('meta', {});
-let metaT; const saveMeta = () => { clearTimeout(metaT); metaT = setTimeout(() => store.set('meta', Object.fromEntries(Object.entries(META).filter(([, t]) => t && !t.pending))), 400); }; // search results aren't kept
+let metaT; const saveMeta = () => { clearTimeout(metaT); metaT = setTimeout(() => { const use = inUse(); store.set('meta', Object.fromEntries(Object.entries(META).filter(([id, t]) => t && use.has(id)))); }, 400); }; // search results you didn't play or save aren't kept
+const inUse = () => new Set([...LIKES, ...Object.keys(DLX), ...EV.map(e => e.i), ...Object.values(PL).flatMap(p => p.ids || []), ...store.get('recent', []), ...PS.q.map(t => t.id)]);
 const LIKES = store.get('likes', []);           // ordered ids, newest last
 const likeSet = new Set(LIKES);
 const EV = store.get('ev', []);                 // listening events
@@ -134,7 +135,8 @@ window.onYouTubeIframeAPIReady = () => {
   const pv = { playsinline: 1, controls: 0, rel: 0, iv_load_policy: 3, fs: 0, disablekb: 1, modestbranding: 1, origin: location.origin };
   yt = new YT.Player('yt', { width: '100%', height: '100%', playerVars: pv, events: { onReady: () => { ytReady = true; }, onStateChange: onYTState, onError: onYTError } });
 };
-/* Keyless YouTube search: the Jina reader renders youtube.com/results and returns it as text. */
+/* YouTube search, no key. The laptop answers fastest (yt-dlp); without it, the free
+   Jina reader renders youtube.com/results and returns it as text. */
 const parseDur = s => s ? String(s).split(':').reduce((a, b) => a * 60 + +b, 0) : 0;
 async function jinaSearch(q) {
   const r = await fetch('https://r.jina.ai/https://www.youtube.com/results?search_query=' + encodeURIComponent(q), { headers: { 'X-Timeout': '12', 'X-Wait-For-Selector': 'ytd-video-renderer' } });
@@ -150,120 +152,22 @@ async function jinaSearch(q) {
     const seg = before.slice(before.lastIndexOf('[![Image')), d = seg.match(/\)\s+(\d{1,2}(?::\d{2}){1,2})\s/);
     out.push({ id, title, ch: ch ? ch[1].trim() : '', dur: d ? parseDur(d[1]) : 0, views: vw ? vw[1] : '' });
   }
-  if (!out.length) throw new Error('no results');
   return out;
 }
 
-/* Search runs on Apple Music's catalog, so every result is a real released song
-   with its exact title, artists, film/album and length. The matching YouTube
-   upload is found when you play it. */
-const CC = () => (S.country || ((navigator.language || 'en-US').split('-')[1] || 'us')).toLowerCase().slice(0, 2);
-const amArt = u => String(u || '').replace(/\/\d+x\d+(bb)?\.(jpg|png)$/, '/600x600bb.jpg');
-function amTrack(o) {
-  const t = { id: 'am:' + o.id, title: o.title, artist: o.artist, art: amArt(o.art), dur: o.dur || 0, album: o.album || '', rel: o.rel || '', pending: true };
-  META[t.id] = Object.assign(META[t.id] || {}, t); return META[t.id];
+const laptopSearch = async q => {
+  if (ONLAP) { const r = await fetch(`${HELPER}/search?q=${encodeURIComponent(q)}`); if (!r.ok) throw new Error('laptop ' + r.status); return (await r.json()).results; }
+  if (!PAIR || store.get('syncErr')) throw new Error('no laptop');
+  return (await Link.ask('search', { q }, 9000)).results;
+};
+const found = new Map(); // repeated searches are instant
+async function ytSearch(q) {
+  const k = q.toLowerCase(); if (found.has(k)) return found.get(k);
+  let list; try { list = await Promise.any([laptopSearch(q).then(l => { if (!l.length) throw 0; return l; }), jinaSearch(q).then(l => { if (!l.length) throw 0; return l; })]); }
+  catch (e) { if (e.errors && e.errors.every(x => x === 0 || x.message === 'no laptop')) return []; throw new Error('search unavailable'); }
+  const ts = list.filter(v => !/^Mix\s*[-–]/.test(v.title)).map(v => Object.assign(trackFrom(v.id, v.title, v.ch), { dur: v.dur || 0, views: v.views || '' }));
+  found.set(k, ts); return ts;
 }
-const amFromApi = x => amTrack({ id: x.trackId, title: x.trackName, artist: x.artistName, art: x.artworkUrl100, dur: (x.trackTimeMillis || 0) / 1000, album: x.collectionName, rel: x.releaseDate });
-async function itunesSearch(q) {
-  const r = await fetch(`https://itunes.apple.com/search?media=music&entity=song&limit=25&country=${CC()}&term=${encodeURIComponent(q)}`);
-  const j = await r.json(); const seen = new Set(), asked = Match.versions(q);
-  const special = t => Match.versions(t.title) && Match.versions(t.title) !== asked ? 1 : 0; // originals before live/remix/cover versions
-  return (j.results || []).filter(x => x.trackId && x.kind === 'song').map(amFromApi)
-    .filter(t => { const k = Match.full(t.title) + '|' + akey(t.artist); return !seen.has(k) && seen.add(k); }) // the same song on several albums: once
-    .sort((a, b) => special(a) - special(b));
-}
-/* ───────── The right upload for a song ─────────
-   match.js decides what counts: the official studio audio or the official music
-   video, nothing else. Candidates come from data/songs.tsv (instant, then checked
-   against YouTube's own title and channel) and from a YouTube search. If no
-   official upload is found, Echo says so instead of playing something else. */
-let DSP = null;
-function loadDS() {  // song name → [[id, artist, seconds]]
-  return DSP || (DSP = fetch('data/meta.json', { cache: 'no-cache' }).then(r => r.json()).catch(() => ({}))
-    .then(m => fetch('data/songs.tsv?u=' + (m.updated || ''))).then(r => r.ok ? r.text() : '')
-    .then(text => {
-      const by = new Map();
-      for (const line of text.split('\n')) { const p = line.split('\t'); if (p.length < 3 || p[0] === 'id') continue; const k = norm(Match.core(p[1])); if (!by.has(k)) by.set(k, []); by.get(k).push([p[0], p[2], +p[6] || 0]); }
-      return by;
-    }).catch(() => new Map()));
-}
-const BAD = new Set(store.get('bad', []));   // uploads that turned out wrong, or can't be played outside YouTube
-const markBad = id => { BAD.add(id); store.set('bad', [...BAD].slice(-500)); };
-async function fromCatalog(song) {
-  const rows = (await loadDS()).get(norm(Match.core(song.title))) || [], as = Match.artists(song);
-  const c = rows.filter(([id, a, d]) => !BAD.has(id) && as.some(x => norm(a).includes(x)) && Match.videoLength(song, d)).slice(0, 5);
-  const seen = await pool(c, 5, async ([id, , d]) => {
-    const r = await fetch('https://www.youtube.com/oembed?format=json&url=' + encodeURIComponent('https://www.youtube.com/watch?v=' + id));
-    if (!r.ok) return null;                  // deleted, private or not playable here
-    const j = await r.json(); return { id, title: j.title, ch: j.author_name, dur: d, views: '?' };
-  });
-  return Match.rank(song, seen.filter(Boolean), BAD);
-}
-async function fromYouTube(song) {
-  const name = Match.core(song.title), by = primaryArtist(song.artist), ver = Match.versions(song.title);
-  const film = (String(song.title).match(/[\(\[]\s*from\s+["“”']?(.+?)["“”']?\s*[\)\]]/i) || [])[1] || (Match.film(song) ? Match.core(song.album).replace(/\s+-\s+(single|ep)$/i, '') : '');
-  let best = [], err = null;
-  for (const q of [[name, ver, by], [name, ver, film || by, 'official']]) {
-    try { best = Match.rank(song, await jinaSearch(q.filter(Boolean).join(' ')), BAD); err = null; } catch (e) { if (e.message !== 'no results') err = e; }
-    if (best.length) return best;
-  }
-  if (err) throw err;
-  return best;
-}
-// The song's details live on the upload's id, so likes, playlists and downloads keep working.
-function adopt(song, hits) {
-  const id = hits[0].v.id;
-  META[id] = Object.assign(META[id] || {}, { id, title: song.title, artist: song.artist, art: song.art, album: song.album, dur: song.dur || 0, kind: hits[0].m.kind, alts: hits.slice(1, 4).map(h => h.v.id), fixed: true });
-  saveMeta(); return META[id];
-}
-const resolving = {};
-function resolveYT(t) {
-  if (!t || !t.pending) return Promise.resolve(t);
-  const m = store.get('mv:' + t.id);
-  if (m && META[m] && !BAD.has(m)) return Promise.resolve(META[m]);
-  return resolving[t.id] || (resolving[t.id] = (async () => {
-    let hits = await fromCatalog(t).catch(() => []);
-    if (!hits.length || !hits[0].m.sure) { const more = await fromYouTube(t).catch(e => { if (!hits.length) throw e; return []; }); if (more.length) hits = [...more, ...hits.filter(h => !more.some(x => x.v.id === h.v.id))].sort((a, b) => b.m.score - a.m.score); }
-    if (!hits.length) throw new Error('no official upload');
-    const r = adopt(t, hits); store.set('mv:' + t.id, r.id); return r;
-  })().finally(() => delete resolving[t.id]));
-}
-// This upload is wrong (bad length, blocked, or you said so): find the song's next official upload.
-async function findAnother(t) {
-  markBad(t.id);
-  let song = { title: t.title, artist: t.artist, album: t.album || '', dur: t.dur || 0, art: t.art };
-  const next = (t.alts || []).filter(id => !BAD.has(id));
-  let r;
-  if (next.length) r = adopt(song, next.map(id => ({ v: { id }, m: { kind: 'video' } })));
-  else {
-    if (!song.dur || !song.album) { // saved by an older version without Apple's details: look the song up first
-      const want = Match.full(song.title), as = Match.artists(song);
-      const hit = (await itunesSearch(Match.core(song.title) + ' ' + primaryArtist(song.artist))).find(x => Match.artists(x).some(a => as.includes(a)) && (Match.full(x.title) === want || (norm(Match.core(x.title)) === norm(Match.core(song.title)) && Match.versions(x.title) === Match.versions(song.title))));
-      if (!hit) throw new Error('not in Apple Music');
-      song = hit;
-    }
-    const hits = await fromYouTube(song); if (!hits.length) throw new Error('no official upload');
-    r = adopt(song, hits);
-  }
-  swapId(t.id, r.id); return r;
-}
-const SWAPS = store.get('swaps', {});        // wrong upload → right one, on every device
-function applySwaps() { // history and downloads follow a replaced upload
-  const to = id => { for (let n = 0; SWAPS[id] && n < 9; n++) id = SWAPS[id]; return id; };
-  let ch = false; for (const e of EV) if (SWAPS[e.i]) { e.i = to(e.i); ch = true; } if (ch) store.set('ev', EV);
-  for (const id of Object.keys(SWAPS)) { if (DLX[id]) { delete DLX[id]; store.set('dlx', DLX); idb.del(id + ':audio').catch(() => {}); } if (REQ.has(id)) { REQ.delete(id); REQ.add(to(id)); } }
-}
-function swapId(from, to) { // keep likes and playlists pointing at the right upload
-  if (from === to) return;
-  delete SWAPS[to]; SWAPS[from] = to; store.set('swaps', SWAPS); applySwaps(); scheduleSync();
-  const i = LIKES.indexOf(from);
-  if (i >= 0) { likeSet.delete(from); if (likeSet.has(to)) LIKES.splice(i, 1); else { LIKES[i] = to; likeSet.add(to); } store.set('likes', LIKES); noteLike(from, false); noteLike(to, true); }
-  let ch = false;
-  for (const p of Object.values(PL)) { const k = (p.ids || []).indexOf(from); if (k >= 0) { if (p.ids.includes(to)) p.ids.splice(k, 1); else p.ids[k] = to; p.at = Date.now(); ch = true; } }
-  if (ch) { store.set('pl', PL); scheduleSync(); }
-  store.set('recent', [...new Set(store.get('recent', []).map(x => x === from ? to : x))]);
-}
-const wrongLength = (t, d) => !!d && (t.dur ? !Match.videoLength(t, d) : d < 60 || d > 900);
 
 /* ───────────────────────── playback ───────────────────────── */
 const lv = $('#lv');
@@ -283,23 +187,9 @@ function dropCur(msg) { // this song can't be played: say so, carry on with your
   if (PS.i < PS.q.length) { loadCur(); return; }
   PS.i = PS.q.length - 1; pause(); renderPlayer(); renderPP();
 }
-async function replaceCur(t) {
-  if (!navigator.onLine) { toast('You are offline'); return; }
-  pause(); $('#miniArtist').textContent = 'Finding the official upload…';
-  try { const r = await findAnother(t); if (cur() !== t) return; PS.q[PS.i] = r; loadCur(); }
-  catch { if (cur() === t) dropCur(`No other official upload of “${t.title}” found`); }
-}
 async function loadCur(autoplay = true) {
-  let t = cur(); if (!t) return;
-  if (t.pending) {
-    pause(); renderPlayer(); $('#miniArtist').textContent = 'Finding the official upload…';
-    try { const r = await resolveYT(t); if (cur() !== t) return; PS.q[PS.i] = r; t = r; }
-    catch (e) {
-      if (cur() !== t) return;
-      dropCur(/no official/.test(e.message) ? `No official upload of “${t.title}” found on YouTube` : `Couldn't reach YouTube search for “${t.title}”. Try again in a moment`); return;
-    }
-  }
-  PS.logged = false; PS.startT = Date.now(); PS.dlAsked = false; PS.lenChecked = false;
+  const t = cur(); if (!t) return;
+  PS.logged = false; PS.startT = Date.now(); PS.dlAsked = false; 
   $('#tapHint').hidden = true;
   const localKey = await pickLocal(t);
   if (PS.url) { URL.revokeObjectURL(PS.url); PS.url = null; }
@@ -316,7 +206,6 @@ async function loadCur(autoplay = true) {
     if (autoplay) setTimeout(() => { if (cur() === t && PS.src === 'yt') { let st; try { st = yt.getPlayerState(); } catch {} if (st !== 1 && st !== 3) { $('#tapHint').hidden = false; if (!$('#np').classList.contains('open')) openNP(); setMode('video', true); } } }, 3500);
   }
   renderPlayer(); loadLyrics(t); setMediaSession(t); paintColor(t);
-  const nx = PS.q[PS.i + 1]; if (nx) resolveYT(nx).catch(() => {});
 }
 async function pickLocal(t) {
   const d = DLX[t.id]; if (!d) return null;
@@ -328,7 +217,7 @@ function onStarted() {
   const t = cur(); if (!t || PS.logged) return; PS.logged = true; logEv('play', t); bumpRecent(t.id);
 }
 // left within the first 30 seconds: not a song to keep, so it isn't downloaded
-function noteSkip() { const t = cur(); if (t && !t.pending && PS.logged && curTime() < 30 && curDur() > 45) logEv('skip', t); }
+function noteSkip() { const t = cur(); if (t && PS.logged && curTime() < 30 && curDur() > 45) logEv('skip', t); }
 function onEnded() { logEv('done', cur()); PS.logged = false; if (PS.repeat === 2) { seekTo(0); play(); return; } next(false); }
 // Plays what you queued (playlist, liked songs, "Add to queue") and then stops.
 function next(user = true) {
@@ -346,8 +235,6 @@ function onYTState(e) {
   if (PS.src !== 'yt') return;
   if (e.data === 1) {
     PS.playing = true; $('#tapHint').hidden = true;
-    const t = cur(), d = curDur();
-    if (!PS.lenChecked && d) { PS.lenChecked = true; if (wrongLength(t, d)) { replaceCur(t); return; } }
     onStarted();
   }
   else if (e.data === 2 || e.data === -1 || e.data === 5) PS.playing = false;
@@ -356,7 +243,8 @@ function onYTState(e) {
 }
 function onYTError(e) {
   if (PS.src !== 'yt') return;
-  const t = cur(); if (t) replaceCur(t); // removed, or not playable outside YouTube
+  const t = cur(); if (!t) return;
+  dropCur(e.data === 101 || e.data === 150 ? `YouTube doesn't let “${t.title}” play here. Use ⋯ → Download, or pick another one` : `“${t.title}” isn't available on YouTube. Pick another one`);
 }
 lv.addEventListener('playing', () => { PS.playing = true; onStarted(); renderPP(); });
 lv.addEventListener('pause', () => { PS.playing = false; renderPP(); });
@@ -443,7 +331,7 @@ function toggleLike(t) {
    From lrclib.net (free, no key): time-synced lines that follow the song when
    available (tap a line to jump there), plain lyrics otherwise. */
 const LY = { id: null, synced: null, plain: null, status: 'loading' };
-const cleanForSearch = Match.core;
+const cleanForSearch = s => String(s).replace(/\s*[\(\[].*?[\)\]]/g, '').replace(/^(lyrical|full (video|song|audio)|official)\s*:\s*/i, '').replace(/\s+(ft|feat|featuring)\.?\s.*$/i, '').replace(/["“”]/g, '').trim();
 async function loadLyrics(t) {
   Object.assign(LY, { id: t.id, synced: null, plain: null, status: 'loading' }); renderLyrics();
   if (String(t.id).startsWith('local:')) { LY.status = 'none'; renderLyrics(); return; }
@@ -520,6 +408,12 @@ function keepKey() { // the key stays in the address, and in the icon made by "A
     }).catch(() => {});
   }
 }
+const SWAPS = store.get('swaps', {});                  // uploads replaced earlier → their replacement, on every device
+function applySwaps() {
+  const to = id => { for (let n = 0; SWAPS[id] && n < 9; n++) id = SWAPS[id]; return id; };
+  let ch = false; for (const e of EV) if (SWAPS[e.i]) { e.i = to(e.i); ch = true; } if (ch) store.set('ev', EV);
+  for (const id of Object.keys(SWAPS)) { if (DLX[id]) { delete DLX[id]; store.set('dlx', DLX); idb.del(id + ':audio').catch(() => {}); } if (REQ.has(id)) { REQ.delete(id); REQ.add(to(id)); } }
+}
 function noteLike(id, on) { LIKE_TS[id] = [on ? 1 : 0, Date.now()]; store.set('likeTs', LIKE_TS); scheduleSync(); }
 function scheduleSync(ms = 4000) { clearTimeout(syncT); syncT = setTimeout(syncNow, ms); }
 async function line_() { // how to reach the shared copy from here
@@ -567,7 +461,7 @@ function merge(R) {
     R.meta = R.meta || {};
     for (const [id, m] of Object.entries(R.meta)) if (!META[id]) META[id] = { id, title: m[0], artist: m[1], art: m[2] || undefined, album: m[3] || '', dur: m[4] || 0, fixed: true };
     for (const id of new Set([...LIKES, ...EV.map(e => e.i), ...Object.values(PL).flatMap(x => x.ids || [])])) {
-      const m = META[id]; if (m && m.title && !String(id).startsWith('local:') && !m.pending && (!R.meta[id] || (!R.meta[id][4] && m.dur))) R.meta[id] = [m.title, m.artist || '', m.art || '', m.album || '', Math.round(m.dur || 0)];
+      const m = META[id]; if (m && m.title && !String(id).startsWith('local:') && (!R.meta[id] || (!R.meta[id][4] && m.dur))) R.meta[id] = [m.title, m.artist || '', m.art || '', m.album || '', Math.round(m.dur || 0)];
     }
     saveMeta();
     const rec = [...new Set([...store.get('recent', []), ...(R.recent || [])].map(i => SWAPS[i] || i))].slice(0, 60); store.set('recent', rec); R.recent = rec;
@@ -635,7 +529,7 @@ async function download(t) {
 // Everything you like, add to a playlist or listen to is copied here in the background, one at a time.
 const dlQ = []; let dlBusy = false;
 function queueDl(t) {
-  if (!t || t.pending || DLX[t.id] || String(t.id).startsWith('local:') || dlQ.some(x => x.id === t.id)) return false;
+  if (!t || DLX[t.id] || String(t.id).startsWith('local:') || dlQ.some(x => x.id === t.id)) return false;
   dlQ.push(t); runDl(); return true;
 }
 async function runDl() {
@@ -704,22 +598,15 @@ function trackMenu(t, opts = {}) {
     <button class="mi" data-a="next">${ic('next2')}Play next</button>
     <button class="mi" data-a="queue">${ic('queue')}Add to queue</button>
     ${String(t.id).startsWith('local:') ? '' : `<button class="mi" data-a="dla">${ic('dl')}Download</button>`}
-    ${String(t.id).startsWith('local:') || t.pending ? '' : `<button class="mi" data-a="fix">${ic('refresh')}Wrong song? Find the right one</button>`}
     ${DLX[t.id] ? `<button class="mi" data-a="rmdl">${ic('trash')}Remove download</button>` : ''}
-    ${String(t.id).startsWith('local:') || t.pending ? '' : `<button class="mi" data-a="share">${ic('share')}Share</button><a class="mi" href="https://www.youtube.com/watch?v=${esc(t.id)}" target="_blank" rel="noopener">${ic('yt')}Open on YouTube</a>`}`);
+    ${String(t.id).startsWith('local:') ? '' : `<button class="mi" data-a="share">${ic('share')}Share</button><a class="mi" href="https://www.youtube.com/watch?v=${esc(t.id)}" target="_blank" rel="noopener">${ic('yt')}Open on YouTube</a>`}`);
   s.onclick = async e => {
     const b = e.target.closest('[data-a]'); if (!b) return; const a = b.dataset.a; closeSheet();
-    if (t.pending && !['next', 'queue'].includes(a)) { const tn = toast('Finding on YouTube…', 0); try { t = await resolveYT(t); tn.hide(); } catch { tn.set('No official upload found on YouTube'); tn.hide(2500); return; } }
     if (a === 'like') toggleLike(t);
     else if (a === 'pl') addToPlaylist(t);
     else if (a === 'rmpl') { const p = PL[opts.plId]; p.ids = p.ids.filter(x => x !== t.id); p.at = Date.now(); store.set('pl', PL); scheduleSync(); renderView(); }
     else if (a === 'next') { if (!cur()) playQueue([t], 0, 'Queue'); else { PS.q.splice(PS.i + 1, 0, t); toast('Playing next'); } }
     else if (a === 'queue') { if (!cur()) playQueue([t], 0, 'Queue'); else { PS.q.push(t); toast('Added to queue'); } }
-    else if (a === 'fix') {
-      if (cur() && cur().id === t.id) { replaceCur(cur()); return; }
-      const tn = toast('Finding the right one…', 0);
-      try { await findAnother(t); tn.set('Replaced with another official upload'); renderView(); } catch { tn.set('No other official upload found'); } tn.hide(2500);
-    }
     else if (a === 'dla') download(t);
     else if (a === 'rmdl') removeLocal(t.id);
     else if (a === 'share') shareTrack(t);
@@ -753,9 +640,6 @@ function renderQueueSheet(s) {
 /* ───────────────────────── settings ───────────────────────── */
 function openSettings() {
   const s = sheet(`<div class="grab"></div><h3>Settings</h3>
-    <label for="sCc">Country for search</label>
-    <input type="text" id="sCc" value="${esc(CC())}" maxlength="2" placeholder="in" autocomplete="off">
-    <div class="help">Two-letter code, e.g. in, us, gb.</div>
     <label>Your laptop</label>
     <div class="help" id="lapSt">Checking…</div><div id="pairBox"></div>
     <div class="tog"><span>Copy songs from the laptop only on Wi-Fi</span><input type="checkbox" id="sWifi" ${S.wifiOnly ? 'checked' : ''}></div>
@@ -771,7 +655,7 @@ function openSettings() {
     const h = $('#howC'); if (h) h.onclick = e => { e.preventDefault(); connectHelp(); }; };
   status(); onLaptop().then(ok => { ONLAP = ok; status(); const b = $('#pairBox'); if (ok && b) showPairing(b).catch(() => { b.innerHTML = '<p class="help">Couldn’t load the QR code. Check your connection.</p>'; }); else if (PAIR) syncNow().then(status); });
   $('#sSave', s).onclick = () => {
-    S.country = ($('#sCc').value.trim().toLowerCase().match(/^[a-z]{2}$/) || [''])[0]; S.wifiOnly = $('#sWifi').checked;
+    S.wifiOnly = $('#sWifi').checked;
     S.preferLocal = $('#sLoc').checked; S.autoDl = $('#sAdl').checked; saveS(); closeSheet(); toast('Saved'); renderView();
   };
   $('#sExp', s).onclick = () => {
@@ -801,32 +685,31 @@ function bindRows(root, tracks, ctx, ctxKey, opts = {}) {
 function viewSearch(q = '') {
   const recentQ = store.get('recentQ', []);
   V.innerHTML = `<div class="top"><h1>Search</h1><button class="ib" id="gear" aria-label="Settings">${ic('gear')}</button></div>
-    <div class="sbox"><form id="sf">${ic('search')}<input id="sq" type="search" enterkeyhint="search" placeholder="Song, artist or film" value="${esc(q)}" autocomplete="off"></form></div>
+    <div class="sbox"><form id="sf">${ic('search')}<input id="sq" type="search" enterkeyhint="search" placeholder="Search YouTube" value="${esc(q)}" autocomplete="off"></form></div>
     <div id="sr"></div>`;
   $('#gear').onclick = openSettings;
   const inp = $('#sq'), sr = $('#sr');
   const idle = () => {
     sr.innerHTML = recentQ.length ? `<h3 class="sh">Recent searches</h3><div class="recent-q">${recentQ.map(x => `<button class="chip" data-q="${esc(x)}">${esc(x)}</button>`).join('')}</div>`
-      : '<p class="empty">Search for a song, tap it, and it plays.</p>';
+      : '<p class="empty">Search, then tap the one you want. It plays as audio.</p>';
   };
-  // songs you already have, so they're found offline too
-  const mine = s => { const w = Match.words(s); return w.length ? [...new Set([...Object.keys(DLX), ...LIKES, ...Object.values(PL).flatMap(p => p.ids || [])])].map(i => META[i]).filter(t => t && t.title && w.every(x => norm(t.title + ' ' + t.artist).includes(x))).slice(0, 5) : []; };
+  // songs you already have: shown while you type, and offline
+  const mine = s => { const w = s.split(/\s+/).map(norm).filter(Boolean); return w.length ? [...new Set([...Object.keys(DLX), ...LIKES, ...Object.values(PL).flatMap(p => p.ids || [])])].map(i => META[i]).filter(t => t && t.title && w.every(x => norm(t.title + ' ' + t.artist).includes(x))).slice(0, 5) : []; };
+  const pick = t => `<div class="row pick${cur() && cur().id === t.id ? ' cur' : ''}" data-id="${esc(t.id)}" data-i="@"><img src="${esc(`https://i.ytimg.com/vi/${t.id}/mqdefault.jpg`)}" alt="" loading="lazy"><div class="rm"><b>${esc(t.raw || t.title)}</b><span>${DLX[t.id] ? ic('dlDone') : ''}${esc([t.ch, t.dur ? fmt(t.dur) : '', t.views ? t.views + ' views' : ''].filter(Boolean).join(' · '))}</span></div><button class="ib" data-menu="@" aria-label="More">${ic('more')}</button></div>`;
   let tok = 0;
-  const show = async (s, entered) => {
-    const my = ++tok, loc = mine(s);
-    sr.innerHTML = (loc.length ? `<h3 class="sh">In your library</h3><div id="srl">${loc.map((t, i) => rowHTML(t, i)).join('')}</div>` : '') + '<div id="sra"><p class="muted small" style="margin-top:16px">Searching…</p></div>';
-    if (loc.length) bindRows($('#srl'), loc, 'Search', '', { single: true });
-    if (entered) store.set('recentQ', [s, ...recentQ.filter(x => x.toLowerCase() !== s.toLowerCase())].slice(0, 10));
-    let ts; try { ts = await itunesSearch(s); } catch { if (my === tok) $('#sra').innerHTML = '<p class="empty">Search didn’t answer. Check your connection and try again.</p>'; return; }
+  const lib = s => { const loc = mine(s); sr.innerHTML = (loc.length ? `<h3 class="sh">In your library</h3><div id="srl">${loc.map((t, i) => rowHTML(t, i)).join('')}</div>` : '') + '<div id="sra"></div>'; if (loc.length) bindRows($('#srl'), loc, 'Search', '', { single: true }); };
+  const show = async s => {
+    const my = ++tok; lib(s); $('#sra').innerHTML = '<p class="muted small" style="margin-top:16px">Searching YouTube…</p>';
+    store.set('recentQ', [s, ...recentQ.filter(x => x.toLowerCase() !== s.toLowerCase())].slice(0, 10));
+    let ts; try { ts = await ytSearch(s); } catch { if (my === tok) $('#sra').innerHTML = '<p class="empty">YouTube search didn’t answer. Wait a moment and try again.</p>'; return; }
     if (my !== tok) return; const el = $('#sra');
-    el.innerHTML = ts.length ? '<h3 class="sh">Songs</h3>' + ts.map((t, i) => rowHTML(t, i)).join('') : '<p class="empty">No songs found.</p>';
+    el.innerHTML = ts.length ? '<h3 class="sh">YouTube</h3>' + ts.map((t, i) => pick(t).replace(/="@"/g, `="${i}"`)).join('') : '<p class="empty">Nothing found.</p>';
     bindRows(el, ts, 'Search', '', { single: true });
-    if (entered && ts[0]) resolveYT(ts[0]).catch(() => {}); // get the top result ready so it starts quickly
   };
-  let deb; inp.oninput = () => { clearTimeout(deb); deb = setTimeout(() => { const s = inp.value.trim(); if (s) show(s, false); else { tok++; idle(); } }, 450); };
-  $('#sf').onsubmit = e => { e.preventDefault(); clearTimeout(deb); inp.blur(); const s = inp.value.trim(); if (s) { history.replaceState(null, '', '#search/' + encodeURIComponent(s)); keepKey(); show(s, true); } };
+  inp.oninput = () => { tok++; const s = inp.value.trim(); s ? lib(s) : idle(); };
+  $('#sf').onsubmit = e => { e.preventDefault(); inp.blur(); const s = inp.value.trim(); if (s) { history.replaceState(null, '', '#search/' + encodeURIComponent(s)); keepKey(); show(s); } };
   sr.addEventListener('click', e => { const c = e.target.closest('[data-q]'); if (c) { inp.value = c.dataset.q; $('#sf').requestSubmit(); } });
-  if (q) show(q, true); else idle();
+  if (q) show(q); else idle();
 }
 function viewLibrary() {
   const pls = Object.entries(PL).filter(([, p]) => !p.del).sort((a, b) => b[1].at - a[1].at);

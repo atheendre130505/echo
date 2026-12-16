@@ -237,3 +237,7 @@ h3.sh{font-size:20px;margin:26px 0 12px;letter-spacing:-.2px}
 }
 .qr{width:220px;margin:14px auto;background:#fff;border-radius:10px;padding:6px}
 .qr svg{width:100%;height:auto;display:block}
+.row.pick{align-items:flex-start;padding:10px 0}
+.row.pick img{width:84px;height:48px}
+.row.pick .rm b{white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;line-height:1.3}
+.row.pick .rm span{margin-top:3px;display:block}

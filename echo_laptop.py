@@ -29,6 +29,7 @@ import threading
 import time
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import echo_dl  # noqa: E402
@@ -158,6 +159,18 @@ def download_loop(st):
         WAKE.wait(600)
 
 
+def search(q):
+    """YouTube search, as the phone or browser shows it."""
+    import yt_dlp
+    with yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True, 'extract_flat': True, 'skip_download': True}) as y:
+        r = y.extract_info('ytsearch20:' + str(q)[:200], download=False)
+
+    def short(n):
+        return next((f'{n / d:.1f}'.rstrip('0').rstrip('.') + u for d, u in ((1e9, 'B'), (1e6, 'M'), (1e3, 'K')) if n >= d), str(n)) if n else ''
+    return {'results': [{'id': e['id'], 'title': e.get('title') or '', 'ch': e.get('channel') or e.get('uploader') or '', 'dur': round(e.get('duration') or 0), 'views': short(e.get('view_count'))}
+                        for e in r.get('entries') or [] if echo_dl.ID_RE.match(e.get('id') or '') and not e.get('live_status') == 'is_live']}
+
+
 # ---------- Echo in this laptop's own browser ----------
 class Handler(echo_dl.Handler):
     out = str(MUSIC)
@@ -186,6 +199,11 @@ class Handler(echo_dl.Handler):
             return self._json(200, {'ok': True, 'app': 'echo-dl', 'laptop': True})
         if path == '/state':
             return self._json(200, self.st.get())
+        if path == '/search':
+            try:
+                return self._json(200, search(parse_qs(self.path.partition('?')[2]).get('q', [''])[0]))
+            except Exception as e:
+                return self._json(502, {'error': str(e)[:160]})
         if path == '/pair':
             return self._json(200, {'pair': self.st.cfg['pair']})
         return super().do_GET()
@@ -260,6 +278,8 @@ class Link:
                 out = await asyncio.to_thread(self.st.get)
             elif op == 'put':
                 out = await asyncio.to_thread(self.st.put, msg)
+            elif op == 'search':
+                out = await asyncio.to_thread(search, msg.get('q', ''))
             elif op == 'offer':
                 out = await self.offer(msg)
             else:
