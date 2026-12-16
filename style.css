@@ -235,3 +235,5 @@ h3.sh{font-size:20px;margin:26px 0 12px;letter-spacing:-.2px}
   .sheet{max-width:560px;border-radius:14px;bottom:24px}
   #toast{bottom:120px}
 }
+.qr{width:220px;margin:14px auto;background:#fff;border-radius:10px;padding:6px}
+.qr svg{width:100%;height:auto;display:block}

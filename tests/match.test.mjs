@@ -37,6 +37,10 @@ const CASES = [
     v('cover', 296, '1.6K', 'Isabella Ramos', 'Hello - Adele (Lyrics)'),
     v('nrj', 0, '110M', 'Adele', 'Adele - Hello (Live at the NRJ Awards)'),
     v('official', 367, '3.2B', 'Adele', 'Adele - Hello (Official Music Video)')]],
+  ['a label upload titled in Hindi counts when the length is exact', { title: 'Agar Tum Saath Ho', artist: 'Alka Yagnik & Arijit Singh', album: 'Tamasha (Original Motion Picture Soundtrack)', dur: 341 }, 'audio', [
+    v('fan', 342, '53M', 'Sankalp', 'Agar Tum Saath Ho | Tamasha | Alka Yagnik Arijit Singh | Lyrics Song'),
+    v('cut', 192, '184M', 'T-Series', "अगर तुम साथ हो 'पूरा वीडियो गाना | तमाशा | रणबीर कपूर, दीपिका पादुकोण"),
+    v('audio', 342, '465M', 'T-Series', 'अगर तुम साथ हो पूरा ऑडियो गाना | तमाशा | रणबीर कपूर, दीपिका पादुकोण | टी-सीरिज')]],
   ['loops and compilations are refused', { title: 'Husn', artist: 'Anuv Jain', album: 'Husn - Single', dur: 218 }, 'mv', [
     v('loop', 3831, '2.5K', 'HOUR LOOP EVERYDAY', 'Anuv Jain - HUSN (Official Video) | 1 HOUR LOOP'),
     v('mash', 239, '77M', 'Gravero', 'Let Her Go x Husn (Gravero Mashup) | Anuv Jain'),

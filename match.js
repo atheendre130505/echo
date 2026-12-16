@@ -25,6 +25,7 @@ const Match = (() => {
     s = s.replace(/lo-fi/gi, 'lofi').replace(/\bfilm version\b/gi, 'filmversion'); const w = new Set(words(s)); return VERSIONS.filter(x => w.has(x)).join(' '); };
   // Videos about a song, not the song.
   const JUNK = /\b(making|behind the scenes|bts|teaser|trailer|promo|interview|reacts?|reaction|review|explained|performs?|performance|performing|concert|tour|awards?|karaoke|jukebox|full album|full movie|playlist|top songs|greatest hits|dialogue|scene|status|ringtone|whatsapp|minutes?|hours?|episode|vlog|tutorial|lesson|choreography|dance (cover|video|practice)|shorts|sped up|bass boosted|lyrics? (meaning|translation))\b|#shorts/i;
+  const INDIC = /[\u0900-\u0dff]/, INDIC_JUNK = /मेकिंग|टीज़र|टीजर|ट्रेलर|लाइव|रीमिक्स|अनप्लग्ड|इंटरव्यू|कवर|जूकबॉक्स|स्टेटस/;
   const LABEL = /^(t-?series|yrf|yash raj|saregama|sony ?music|zee music|tips|speed records|eros now|venus|shemaroo|times music|desi music factory|desi melodies|white hill|aditya music|lahari|think music|sun ?tv|sun music|muzik ?247|mango music|universal music|warner (music|records)|red chillies|rajshri|ultra (music|bollywood)|vyrl|play dmf|geet mp3|jass records|humble music|rehaan records|coke studio|junglee music|divo|jjust music|nh studioz|excel|dharma|maddock|atlantic records|republic records|interscope|columbia records|rhino)/i;
 
   const artists = song => String(song.artist || '').split(/,|&|\bx\b|\bfeat\.?|\bft\.?|\bwith\b/i).map(norm).filter(a => a.length > 1);
@@ -50,7 +51,12 @@ const Match = (() => {
   /* → null (not the song) or { kind: 'audio' | 'video', score, sure } */
   function classify(song, v) {
     const title = String(v.title || ''), ch = String(v.ch || '');
-    if (!namesSong(song, title)) return null;
+    if (!namesSong(song, title)) {
+      // Labels also title uploads in Hindi, Tamil, Telugu…, which Apple's English name can't match.
+      // Then the label's own channel and the song's exact length have to agree instead.
+      const local = INDIC.test(title) && !/[a-z]{3,}.*[a-z]{3,}.*[a-z]{3,}/i.test(title), gap = v.dur && song.dur ? Math.abs(v.dur - song.dur) : 99;
+      return local && gap <= 2 && !versions(song.title) && !INDIC_JUNK.test(title) && (LABEL.test(ch) || isArtistChannel(song, ch)) ? { kind: 'video', score: 50 - gap, sure: true } : null;
+    }
     if (JUNK.test(title) && !JUNK.test(song.title)) return null;
     if (versions(title) !== versions(song.title)) return null;
     const d = v.dur && song.dur ? v.dur - song.dur : null;

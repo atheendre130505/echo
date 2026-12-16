@@ -66,9 +66,9 @@ const P = {
 const ic = n => { const [k, d] = P[n]; return `<svg class="${k}" viewBox="0 0 24 24" aria-hidden="true"><path d="${d}"/></svg>`; };
 
 /* ───────────────────────── state ───────────────────────── */
-const S = Object.assign({ ghToken: '', wifiOnly: true, preferLocal: true, autoDl: true, mode: 'audio' }, store.get('settings', {}));
-for (const k of ['cobaltUrl', 'cobaltKey', 'dlVia', 'geniusToken', 'ytKey', 'autoplay']) delete S[k];
-// Settings (incl. keys) are written to localStorage AND IndexedDB, and the browser is asked to keep storage persistent.
+const S = Object.assign({ wifiOnly: true, preferLocal: true, autoDl: true, mode: 'audio' }, store.get('settings', {}));
+for (const k of ['cobaltUrl', 'cobaltKey', 'dlVia', 'geniusToken', 'ytKey', 'autoplay', 'ghToken']) delete S[k];
+// Settings are written to localStorage AND IndexedDB, and the browser is asked to keep storage persistent.
 const saveS = () => { store.set('settings', S); try { idb.kvSet('settings', JSON.parse(JSON.stringify(S))).catch(() => {}); navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch {} };
 const META = store.get('meta', {});
 let metaT; const saveMeta = () => { clearTimeout(metaT); metaT = setTimeout(() => store.set('meta', Object.fromEntries(Object.entries(META).filter(([, t]) => t && !t.pending))), 400); }; // search results aren't kept
@@ -238,7 +238,7 @@ async function findAnother(t) {
   else {
     if (!song.dur || !song.album) { // saved by an older version without Apple's details: look the song up first
       const want = Match.full(song.title), as = Match.artists(song);
-      const hit = (await itunesSearch(Match.core(song.title) + ' ' + primaryArtist(song.artist))).find(x => Match.full(x.title) === want || (norm(Match.core(x.title)) === norm(Match.core(song.title)) && Match.artists(x).some(a => as.includes(a))));
+      const hit = (await itunesSearch(Match.core(song.title) + ' ' + primaryArtist(song.artist))).find(x => Match.artists(x).some(a => as.includes(a)) && (Match.full(x.title) === want || (norm(Match.core(x.title)) === norm(Match.core(song.title)) && Match.versions(x.title) === Match.versions(song.title))));
       if (!hit) throw new Error('not in Apple Music');
       song = hit;
     }
@@ -247,8 +247,15 @@ async function findAnother(t) {
   }
   swapId(t.id, r.id); return r;
 }
+const SWAPS = store.get('swaps', {});        // wrong upload → right one, on every device
+function applySwaps() { // history and downloads follow a replaced upload
+  const to = id => { for (let n = 0; SWAPS[id] && n < 9; n++) id = SWAPS[id]; return id; };
+  let ch = false; for (const e of EV) if (SWAPS[e.i]) { e.i = to(e.i); ch = true; } if (ch) store.set('ev', EV);
+  for (const id of Object.keys(SWAPS)) { if (DLX[id]) { delete DLX[id]; store.set('dlx', DLX); idb.del(id + ':audio').catch(() => {}); } if (REQ.has(id)) { REQ.delete(id); REQ.add(to(id)); } }
+}
 function swapId(from, to) { // keep likes and playlists pointing at the right upload
   if (from === to) return;
+  delete SWAPS[to]; SWAPS[from] = to; store.set('swaps', SWAPS); applySwaps(); scheduleSync();
   const i = LIKES.indexOf(from);
   if (i >= 0) { likeSet.delete(from); if (likeSet.has(to)) LIKES.splice(i, 1); else { LIKES[i] = to; likeSet.add(to); } store.set('likes', LIKES); noteLike(from, false); noteLike(to, true); }
   let ch = false;
@@ -373,7 +380,7 @@ setInterval(() => {
     if (!seeking) { $('#seek').value = d ? Math.round(c / d * 1000) : 0; $('#seek').style.setProperty('--p', pct + '%'); $('#tCur').textContent = fmt(c); }
     $('#tDur').textContent = fmt(d);
     syncLyrics(c);
-    if (S.autoDl && PS.playing && !PS.dlAsked && c > 30 && PS.src === 'yt') { PS.dlAsked = true; queueDl(cur()); }
+    if (S.autoDl && PS.playing && !PS.dlAsked && c > 30 && PS.src === 'yt') { PS.dlAsked = true; if (ONLAP) queueDl(cur()); else syncNow(); }
     if ('mediaSession' in navigator && d && PS.playing) try { navigator.mediaSession.setPositionState({ duration: d, position: Math.min(c, d), playbackRate: 1 }); } catch {}
     if (PS.src === 'yt' && ytReady) { try { const st = yt.getPlayerState(); const pl = st === 1 || st === 3; if (pl !== PS.playing) { PS.playing = pl; renderPP(); } } catch {} }
   }
@@ -486,40 +493,59 @@ function syncLyrics(t, force) {
 }
 
 /* ───────────────────────── sync: phone ⇄ laptop ─────────────────────────
-   Likes, history and playlists are merged through a private GitHub gist.
-   The laptop service downloads your songs and puts the ones this phone doesn't
-   have yet into an "inbox" in your private echo-music repo; Echo copies them
-   from there into its own storage so they play offline, reports what it has,
-   and the laptop clears them from the inbox. Needs one GitHub token (gist + repo). */
-const SYNC_DESC = 'Echo sync (private)', SYNC_FILE = 'echo-sync.json';
+   No account and no token. The laptop service (echo_laptop.py) keeps the shared
+   copy of likes, playlists and history. Echo in the laptop's own browser talks to
+   it directly; the phone is paired once by opening a link (the QR code in the
+   laptop's settings) and then uses link.js. The pairing key stays in the page's
+   address after the #, which is never sent to any server, so a home-screen icon
+   or bookmark keeps working even if the browser wipes Echo's saved data. */
 const LIKE_TS = store.get('likeTs', {});            // id -> [liked 1/0, time changed]
-let LAPTOP = store.get('laptop', null);              // { name, at } — when the laptop service last checked in
-let STORE = store.get('inboxStore', null);           // { repo, inbox: { videoId: blobSha } }
 const DEV = store.get('dev') || (() => { const d = 'd' + Math.random().toString(36).slice(2, 10); store.set('dev', d); return d; })();
 const REQ = new Set(store.get('dlReq', []));          // songs this device asked the laptop to download
+const NOKEEP = new Set(store.get('noKeep', []));      // downloads you removed here: don't copy them back
+let PAIR = store.get('pair', ''), LAP = store.get('lap', { name: '', files: [] });
+let ONLAP = false;                                    // this browser runs on the laptop itself
 let syncT = null, syncing = null;
-function noteLike(id, on) { LIKE_TS[id] = [on ? 1 : 0, Date.now()]; store.set('likeTs', LIKE_TS); scheduleSync(); }
-function scheduleSync(ms = 5000) { if (!S.ghToken) return; clearTimeout(syncT); syncT = setTimeout(syncNow, ms); }
-async function ghApi(path, opt = {}) {
-  const r = await fetch('https://api.github.com' + path, Object.assign({}, opt, { headers: Object.assign({ Authorization: 'Bearer ' + S.ghToken, Accept: 'application/vnd.github+json' }, opt.body ? { 'Content-Type': 'application/json' } : {}) }));
-  if (r.status === 401) throw new Error('GitHub token was rejected');
-  if (!r.ok) throw new Error('GitHub ' + r.status);
-  return r.json();
+const KEY = /~([\w-]{43})$/;
+(() => { const m = location.hash.match(KEY) || location.hash.match(/^#pair=([\w-]{43})$/); if (m && m[1] !== PAIR) { PAIR = m[1]; store.set('pair', PAIR); LAP = { name: '', files: [] }; } if (/^#pair=/.test(location.hash)) history.replaceState(null, '', '#library'); })();
+function keepKey() { // the key stays in the address, and in the icon made by "Add to Home screen"
+  if (!PAIR) return;
+  Link.use(PAIR);
+  if (!KEY.test(location.hash)) history.replaceState(history.state, '', (location.hash || '#search') + '~' + PAIR);
+  if (!keepKey.done) {
+    keepKey.done = true; const base = location.origin + location.pathname;
+    fetch('manifest.webmanifest').then(r => r.json()).then(m => {
+      m.id = base; m.start_url = base + '#search~' + PAIR; m.scope = base; m.icons.forEach(i => { i.src = base + i.src; });
+      $('link[rel=manifest]').href = URL.createObjectURL(new Blob([JSON.stringify(m)], { type: 'application/manifest+json' }));
+    }).catch(() => {});
+  }
 }
-async function syncGist() {
-  let id = store.get('syncGist'); if (id) return id;
-  const g = (await ghApi('/gists?per_page=100')).find(x => x.description === SYNC_DESC && x.files[SYNC_FILE]);
-  id = g ? g.id : (await ghApi('/gists', { method: 'POST', body: JSON.stringify({ description: SYNC_DESC, public: false, files: { [SYNC_FILE]: { content: '{"v":1}' } } }) })).id;
-  store.set('syncGist', id); return id;
+function noteLike(id, on) { LIKE_TS[id] = [on ? 1 : 0, Date.now()]; store.set('likeTs', LIKE_TS); scheduleSync(); }
+function scheduleSync(ms = 4000) { clearTimeout(syncT); syncT = setTimeout(syncNow, ms); }
+async function line_() { // how to reach the shared copy from here
+  ONLAP = await onLaptop();
+  const http = async body => { const r = await fetch(HELPER + '/state', body ? { method: 'POST', body: JSON.stringify(body) } : {}); if (!r.ok) throw new Error('laptop service ' + r.status); return r.json(); };
+  if (ONLAP) return { get: () => http(), put: b => http(b) };
+  return PAIR ? { get: () => Link.ask('get'), put: b => Link.ask('put', b) } : null;
 }
 function syncNow() {
-  if (!S.ghToken) return Promise.resolve();
   return syncing || (syncing = (async () => {
-    const gid = await syncGist();
-    const g = await ghApi('/gists/' + gid);
-    const f = g.files[SYNC_FILE] || {};
-    let text = f.content || '{}'; if (f.truncated && f.raw_url) text = await (await fetch(f.raw_url)).text();
-    let R = {}; try { R = JSON.parse(text); } catch {}
+    const L = await line_(); if (!L) return;
+    for (let tries = 0; ; tries++) {
+      const got = await L.get(), R = got.state || {};
+      const changed = merge(R);
+      LAP = { name: got.name || 'laptop', files: got.files || [] }; store.set('lap', LAP);
+      if (!changed) break;
+      const r = await L.put({ base: got.rev, state: R });
+      if (!r.conflict) break;                        // another device wrote in between: take its changes first
+      if (tries > 3) throw new Error('busy');
+    }
+    store.set('lastSync', Date.now()); store.del('syncErr');
+    pullFromLaptop();
+  })().catch(e => { store.set('syncErr', e.message); }).finally(() => { syncing = null; if (route().name === 'library') renderView(); }));
+}
+// Merges the shared copy R into this device and this device into R. → did R change?
+function merge(R) {
     const before = JSON.stringify(R);
     // likes: the newest change wins on both devices
     for (const id of LIKES) if (!LIKE_TS[id]) LIKE_TS[id] = [1, 0];
@@ -527,9 +553,11 @@ function syncNow() {
     LIKES.length = 0; likeSet.clear();
     Object.entries(LIKE_TS).filter(([, v]) => v[0]).sort((a, b) => a[1][1] - b[1][1]).forEach(([id]) => { LIKES.push(id); likeSet.add(id); });
     store.set('likes', LIKES); store.set('likeTs', LIKE_TS); R.likes = LIKE_TS;
+    R.sw = R.sw || {}; for (const [a, b] of Object.entries(R.sw)) if (!SWAPS[a] && SWAPS[b] !== a) SWAPS[a] = b; store.set('swaps', SWAPS); R.sw = SWAPS;
     // history: everything from both devices
     const key = e => e.i + '|' + e.k + '|' + e.t, have = new Set(EV.map(key));
-    for (const r of R.ev || []) { const e = { i: r[0], a: r[1], k: r[2], t: r[3] }; if (!have.has(key(e))) { EV.push(e); have.add(key(e)); } }
+    for (const r of R.ev || []) { const e = { i: SWAPS[r[0]] || r[0], a: r[1], k: r[2], t: r[3] }; if (!have.has(key(e))) { EV.push(e); have.add(key(e)); } }
+    applySwaps();
     EV.sort((a, b) => a.t - b.t); if (EV.length > 5000) EV.splice(0, EV.length - 5000);
     store.set('ev', EV); R.ev = EV.map(e => [e.i, e.a, e.k, e.t]);
     // playlists: newest version of each wins (deleted ones are kept as a marker)
@@ -537,75 +565,36 @@ function syncNow() {
     store.set('pl', PL); R.pl = PL;
     // song names so the other device can show them
     R.meta = R.meta || {};
-    for (const [id, m] of Object.entries(R.meta)) if (!META[id]) META[id] = { id, title: m[0], artist: m[1], art: m[2] || undefined, fixed: true };
+    for (const [id, m] of Object.entries(R.meta)) if (!META[id]) META[id] = { id, title: m[0], artist: m[1], art: m[2] || undefined, album: m[3] || '', dur: m[4] || 0, fixed: true };
     for (const id of new Set([...LIKES, ...EV.map(e => e.i), ...Object.values(PL).flatMap(x => x.ids || [])])) {
-      const m = META[id]; if (m && m.title && !R.meta[id] && !String(id).startsWith('local:') && !m.pending) R.meta[id] = [m.title, m.artist || '', m.art || ''];
+      const m = META[id]; if (m && m.title && !String(id).startsWith('local:') && !m.pending && (!R.meta[id] || (!R.meta[id][4] && m.dur))) R.meta[id] = [m.title, m.artist || '', m.art || '', m.album || '', Math.round(m.dur || 0)];
     }
     saveMeta();
-    const rec = [...new Set([...store.get('recent', []), ...(R.recent || [])])].slice(0, 60); store.set('recent', rec); R.recent = rec;
-    if (R.laptop) { LAPTOP = R.laptop; store.set('laptop', LAPTOP); }
-    if (R.store) { STORE = R.store; store.set('inboxStore', STORE); }
-    // what this device already has (so the laptop can clear its inbox) and what it asked for
+    const rec = [...new Set([...store.get('recent', []), ...(R.recent || [])].map(i => SWAPS[i] || i))].slice(0, 60); store.set('recent', rec); R.recent = rec;
     for (const id of [...REQ]) if (DLX[id]) REQ.delete(id);
     store.set('dlReq', [...REQ]);
-    const local = await helperUp();
-    R.have = R.have || {}; R.have[DEV] = { ids: Object.keys(DLX).filter(i => /^[\w-]{11}$/.test(i)).sort(), local, at: (R.have[DEV] && R.have[DEV].at) || 0 };
     R.req = R.req || {}; if (REQ.size) R.req[DEV] = [...REQ]; else delete R.req[DEV];
-    if (JSON.stringify(R) !== before) R.have[DEV].at = Date.now();
-    R.v = 1;
-    if (JSON.stringify(R) !== before) await ghApi('/gists/' + gid, { method: 'PATCH', body: JSON.stringify({ files: { [SYNC_FILE]: { content: JSON.stringify(R) } } }) });
-    store.set('lastSync', Date.now()); store.del('syncErr');
-    pullFromLaptop();
-  })().catch(e => { store.set('syncErr', e.message); }).finally(() => { syncing = null; }));
+    R.v = 2;
+    return JSON.stringify(R) !== before;
 }
-// songs worth keeping: liked, finished, or played without skipping (newest first)
+// songs worth keeping: liked, in a playlist, finished, or played without skipping (newest first)
 function wantedIds() {
   const skipped = new Set(), played = [];
   for (const e of EV) { if (e.k === 'skip') skipped.add(e.i); else if (e.k === 'done') { skipped.delete(e.i); played.push(e.i); } else if (e.k === 'play' || e.k === 'pick') played.push(e.i); }
-  return [...new Set([...LIKES.slice().reverse(), ...played.reverse().filter(i => !skipped.has(i))])].filter(i => /^[\w-]{11}$/.test(i));
+  const lists = Object.values(PL).flatMap(p => p.del ? [] : p.ids || []);
+  return [...new Set([...LIKES.slice().reverse(), ...lists, ...played.reverse().filter(i => !skipped.has(i))])].filter(i => /^[\w-]{11}$/.test(i));
 }
 const onWifi = () => { const c = navigator.connection; return !c || !c.type || c.type === 'wifi' || c.type === 'ethernet'; };
-const inInbox = id => !!(STORE && STORE.inbox && STORE.inbox[id]);
 async function pullFromLaptop() {
-  if (!S.autoDl || (S.wifiOnly && !onWifi())) return;
-  const local = await helperUp();
-  let n = 0;
-  for (const id of new Set([...REQ, ...wantedIds()])) {
-    if (DLX[id]) continue;
-    const t = META[id] || { id, title: 'Song', artist: '' };
-    if (local ? queueDl(t) : inInbox(id) && queueInbox(t)) n++;
-    if (n >= 300) break;
-  }
-  if (n && !store.get('pullNoted')) { store.set('pullNoted', 1); toast(`Copying ${n} songs ${local ? 'from your downloader' : 'from your laptop'} so they play offline`); }
-}
-// Songs from the laptop's inbox in your private GitHub repo, one at a time, into Echo's storage.
-const inQ = []; let inBusy = false;
-function queueInbox(t) {
-  if (!t || DLX[t.id] || !inInbox(t.id) || inQ.some(x => x.id === t.id)) return false;
-  inQ.push(t); runInbox(); return true;
-}
-async function runInbox() {
-  if (inBusy) return; inBusy = true; let got = 0;
-  try {
-    while (inQ.length) {
-      const t = inQ.shift(); if (DLX[t.id] || !inInbox(t.id)) continue;
-      try {
-        const r = await fetch(`https://api.github.com/repos/${STORE.repo}/git/blobs/${STORE.inbox[t.id]}`, { headers: { Authorization: 'Bearer ' + S.ghToken, Accept: 'application/vnd.github.raw+json' } });
-        if (!r.ok) continue;
-        await saveLocal(t, 'audio', new Blob([await r.arrayBuffer()], { type: 'audio/mpeg' }));
-        got++;
-      } catch {}
-    }
-  } finally {
-    inBusy = false;
-    if (got) { scheduleSync(3000); if (route().arg === 'dl') renderView(); }
-  }
+  if (!S.autoDl || (!ONLAP && S.wifiOnly && !onWifi())) return;
+  const there = new Set(LAP.files); let n = 0;
+  for (const id of new Set([...REQ, ...wantedIds()])) if (there.has(id) && !DLX[id] && !NOKEEP.has(id) && queueDl(META[id] || { id, title: 'Song', artist: '' })) n++;
+  if (n > 2) toast(`Copying ${n} songs from your laptop so they play offline`);
 }
 
 /* ───────────────────────── downloads ─────────────────────────
-   Downloads run through echo_dl.py (yt-dlp) on your own phone or computer.
-   The script listens on 127.0.0.1:8977, saves the file to Downloads/Echo,
-   and streams it back so the app can also keep it for offline playback. */
+   The laptop service downloads songs as MP3 (yt-dlp). This device copies them
+   into its own storage: directly on the laptop, over Wi-Fi on the phone. */
 const idb = (() => {
   let dbp; const open = () => dbp || (dbp = new Promise((res, rej) => {
     const r = indexedDB.open('echo', 2);
@@ -619,98 +608,61 @@ const idb = (() => {
   };
 })();
 const HELPER = 'http://127.0.0.1:8977';
-const SETUP_CMD = `curl -fsSL ${location.origin}${location.pathname.replace(/[^/]*$/, '')}setup.sh | bash`;
-async function helperUp() {
-  try {
-    const c = new AbortController(); setTimeout(() => c.abort(), 1500);
-    const r = await fetch(HELPER + '/ping', { signal: c.signal });
-    const ok = r.ok && (await r.json()).app === 'echo-dl';
-    if (ok) store.set('helperSeen', 1);
-    return ok;
-  } catch { return false; }
+async function onLaptop() {
+  if (/Android|iPhone|iPad/i.test(navigator.userAgent)) return false;
+  try { const c = new AbortController(); setTimeout(() => c.abort(), 1500); const r = await fetch(HELPER + '/ping', { signal: c.signal }); return r.ok && !!(await r.json()).laptop; } catch { return false; }
 }
-/* Starting the downloader for you: a web page can't run commands, but it can open an app.
-   Echo opens Termux; the line the setup added to Termux's startup starts the downloader.
-   Press Back and Echo carries on as soon as the downloader answers. It then keeps running
-   in the background (Termux holds a wake lock) until the phone restarts. */
-const IS_ANDROID = /Android/i.test(navigator.userAgent);
-const TERMUX_INTENT = 'intent:#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;package=com.termux;S.browser_fallback_url=' + encodeURIComponent('https://f-droid.org/packages/com.termux/') + ';end';
-// Downloads on this device go through its own downloader (Termux on the phone, the laptop service on the laptop).
-async function helperBase() {
-  return (await helperUp()) ? { base: HELPER, key: '', remote: false } : null;
+async function fetchSong(id, onProgress) {
+  if (!ONLAP) return Link.song(id, onProgress);
+  const r = await fetch(`${HELPER}/download?id=${encodeURIComponent(id)}&kind=audio`);
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'laptop service ' + r.status);
+  return r.blob();
 }
-// No downloader here but a laptop is synced: ask the laptop to fetch it; it arrives through the inbox.
-function askLaptop(t) {
-  if (inInbox(t.id)) { queueInbox(t); toast(`Copying “${t.title}” from your laptop…`); return; }
-  REQ.add(t.id); store.set('dlReq', [...REQ]); scheduleSync(500);
-  toast(`Your laptop will download “${t.title}”. It'll be here in a few minutes, playable offline.`, 4500);
+// ⋯ → Download, or the arrow in the player
+async function download(t) {
+  if (!ONLAP) ONLAP = await onLaptop();
+  if (!ONLAP && !PAIR) { connectHelp(); return; }
+  NOKEEP.delete(t.id); store.set('noKeep', [...NOKEEP]); REQ.add(t.id); store.set('dlReq', [...REQ]);
+  if (ONLAP || LAP.files.includes(t.id)) {
+    const tn = toast(`Downloading “${t.title}”…`, 0);
+    try { await saveLocal(t, 'audio', await fetchSong(t.id, p => tn.set(`Downloading “${t.title}”`, p))); tn.set(`“${t.title}” is on this device and plays offline`); tn.hide(3500); scheduleSync(); return; }
+    catch (e) { tn.hide(); if (ONLAP) { toast('Download failed: ' + String(e.message).replace(/^ERROR:\s*/, '').slice(0, 140), 5000); return; } }
+  }
+  await syncNow();
+  toast(store.get('syncErr') ? `Saved. “${t.title}” downloads when your laptop is on` : `Your laptop is downloading “${t.title}”. It'll be here in a minute or two`, 4500);
+  [25, 60, 120].forEach(n => setTimeout(() => REQ.has(t.id) && syncNow(), n * 1000));
 }
-let starting = null;
-function startHelper() {
-  return starting || (starting = (async () => {
-    if (await helperUp()) return true;
-    if (!IS_ANDROID || !store.get('helperSeen')) return false;   // not set up on this phone yet
-    const tn = toast('Opening Termux to start the downloader. Press Back to return.', 0);
-    location.href = TERMUX_INTENT;
-    for (let i = 0; i < 60; i++) {
-      await sleep(1000);
-      if (await helperUp()) { tn.set('Downloader is running'); tn.hide(1500); return true; }
-    }
-    tn.set("The downloader didn't start. Open Termux once, then try again."); tn.hide(5000);
-    return false;
-  })().finally(() => { starting = null; }));
-}
-function helperSetup(t, kind) {
-  const s = sheet(`<div class="grab"></div><h3>Turn on downloads (one time)</h3>
-    <p class="muted small">A website can't save YouTube audio by itself, so a small Python downloader (yt-dlp) runs inside <b>Termux</b> on your phone and saves each song as MP3 to <b>Downloads/Echo</b>. Songs also play offline here.</p>
-    <ol class="steps">
-      <li>Install <b>Termux</b> from <a href="https://f-droid.org/packages/com.termux/" target="_blank" rel="noopener">F-Droid</a> (the Play Store version is outdated).</li>
-      <li>Open Termux, paste this, press Enter, and tap Allow when it asks for storage:<pre id="cmd">${esc(SETUP_CMD)}</pre><button class="btn ghost" id="cpy">Copy command</button></li>
-      <li>Come back here and tap <b>Try again</b>.</li>
-    </ol>
-    <p class="muted small">That's the only setup. After this, when you tap Download and the downloader isn't running, Echo opens Termux for you. It starts by itself: just press Back.</p>
-    <p class="muted small"><b>Easier: use your laptop.</b> If your laptop runs the Echo laptop service, just add your GitHub token in Settings → Sync on this phone. The laptop downloads everything you like or play, and the phone copies the songs in by itself.</p>
-    <div class="bar"><button class="btn acc" id="retry">Try again</button></div>`);
-  $('#cpy', s).onclick = () => navigator.clipboard.writeText(SETUP_CMD).then(() => toast('Copied — paste it in Termux'));
-  $('#retry', s).onclick = () => { closeSheet(); if (t && t.id) download(t, kind); else downloadHistory(); };
-}
-async function download(t, kind, quiet) {
-  let hb = await helperBase();
-  if (!hb) { if (quiet) return; if (S.ghToken && LAPTOP) { askLaptop(t); return; } if (await startHelper()) hb = { base: HELPER, key: '' }; else { helperSetup(t, kind); return; } }
-  const tn = quiet ? { set() {}, hide() {} } : toast(hb.remote ? `Getting “${t.title}” from your laptop…` : `Downloading “${t.title}” on your phone…`, 0);
-  try {
-    const r = await fetch(`${hb.base}/download?id=${encodeURIComponent(t.id)}&kind=${kind}${hb.key ? '&key=' + encodeURIComponent(hb.key) : ''}`);
-    if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || 'helper ' + r.status); }
-    const total = +r.headers.get('content-length') || 0, reader = r.body.getReader(), chunks = []; let got = 0;
-    for (;;) { const { done, value } = await reader.read(); if (done) break; chunks.push(value); got += value.length; tn.set(`Saving into Echo · ${total ? Math.round(got / total * 100) + '%' : (got / 1048576).toFixed(1) + ' MB'}`, total ? got / total : null); }
-    const blob = new Blob(chunks, { type: r.headers.get('content-type') || (kind === 'audio' ? 'audio/mpeg' : 'video/mp4') });
-    await saveLocal(t, kind, blob);
-    tn.set(`Downloaded “${t.title}” — in Downloads/Echo and playable offline`); tn.hide(4000);
-  } catch (e) { tn.set('Download failed: ' + String(e.message).replace(/^ERROR:\s*/, '').slice(0, 160)); tn.hide(6000); }
-}
-// Every song you listen to is saved through the helper in the background, one at a time.
+// Everything you like, add to a playlist or listen to is copied here in the background, one at a time.
 const dlQ = []; let dlBusy = false;
 function queueDl(t) {
   if (!t || t.pending || DLX[t.id] || String(t.id).startsWith('local:') || dlQ.some(x => x.id === t.id)) return false;
   dlQ.push(t); runDl(); return true;
 }
 async function runDl() {
-  if (dlBusy) return; dlBusy = true;
+  if (dlBusy) return; dlBusy = true; let got = 0, fails = 0;
   try {
-    while (dlQ.length) {
-      if (!(await helperBase())) { dlQ.length = 0; break; }
-      const t = dlQ.shift(); if (!DLX[t.id]) await download(t, 'audio', true).catch(() => {});
+    while (dlQ.length && fails < 2) {
+      const t = dlQ.shift(); if (DLX[t.id]) continue;
+      try { await saveLocal(t, 'audio', await fetchSong(t.id)); got++; fails = 0; store.del('copyErr'); } catch (e) { fails++; store.set('copyErr', e.message); }
     }
-  } finally { dlBusy = false; if (route().arg === 'dl') renderView(); }
+  } finally { dlQ.length = 0; dlBusy = false; if (got) scheduleSync(); if (got && route().arg === 'dl') renderView(); }
 }
 async function downloadHistory() {
-  if (!(await helperBase())) {
-    if (S.ghToken && LAPTOP) { await syncNow(); pullFromLaptop(); toast('Copying everything from your laptop. New songs arrive as the laptop downloads them.', 4500); return; }
-    if (!(await startHelper())) { helperSetup(null, 'audio'); return; }
-  }
-  const ids = wantedIds();
-  let n = 0; for (const id of ids) { const t = META[id]; if (t && queueDl(t)) n++; }
-  toast(n ? `Downloading ${n} songs in the background` : 'Everything you listened to is already downloaded');
+  if (!ONLAP && !PAIR) { connectHelp(); return; }
+  await syncNow(); if (store.get('syncErr')) { toast('Your laptop isn’t reachable. Is it on?'); return; }
+  const left = wantedIds().filter(i => !DLX[i]), there = new Set(LAP.files); left.forEach(i => NOKEEP.delete(i)); store.set('noKeep', [...NOKEEP]);
+  left.filter(i => there.has(i)).forEach(i => queueDl(META[i] || { id: i, title: 'Song', artist: '' }));
+  toast(left.length ? `Getting ${left.length} songs` : 'Everything is already on this device');
+}
+function connectHelp() {
+  sheet(`<div class="grab"></div><h3>Connect to your laptop</h3><p class="muted small">Your laptop downloads the songs and keeps everything in sync. Connect once, no account needed:</p>
+    <ol class="steps"><li>On the laptop, open Echo and go to <b>Settings</b>. A QR code is shown.</li><li>Scan it with this phone's camera and open the link in Brave.</li><li>In Brave's menu tap <b>Add to Home screen</b>, and use that icon from then on.</li></ol>`);
+}
+async function showPairing(box) {
+  const { pair } = await (await fetch(HELPER + '/pair')).json(), url = 'https://atheendre130505.github.io/echo/#pair=' + pair;
+  if (!window.qrcode) await new Promise((ok, no) => { const sc = document.createElement('script'); sc.src = 'https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js'; sc.onload = ok; sc.onerror = no; document.head.append(sc); });
+  const q = window.qrcode(0, 'M'); q.addData(url); q.make();
+  box.innerHTML = `<div class="qr">${q.createSvgTag({ cellSize: 4, margin: 8, scalable: true })}</div><ol class="steps"><li>Scan this with your phone's camera and open the link in <b>Brave</b>.</li><li>In Brave's menu tap <b>Add to Home screen</b> and use that icon from then on.</li></ol><p class="help">That's all: no account, no password. Anyone who scans this code can see your Echo library, so only show it to your own phone.</p>`;
 }
 async function saveLocal(t, kind, blob) {
   try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch {}
@@ -721,6 +673,7 @@ async function saveLocal(t, kind, blob) {
 }
 async function removeLocal(id) {
   for (const k of ['audio', 'video']) await idb.del(id + ':' + k).catch(() => {});
+  NOKEEP.add(id); store.set('noKeep', [...NOKEEP]);
   delete DLX[id]; store.set('dlx', DLX); toast('Removed download'); renderView(); if (cur() && cur().id === id) renderPlayer();
 }
 function importFiles(files) {
@@ -767,7 +720,7 @@ function trackMenu(t, opts = {}) {
       const tn = toast('Finding the right one…', 0);
       try { await findAnother(t); tn.set('Replaced with another official upload'); renderView(); } catch { tn.set('No other official upload found'); } tn.hide(2500);
     }
-    else if (a === 'dla') download(t, 'audio');
+    else if (a === 'dla') download(t);
     else if (a === 'rmdl') removeLocal(t.id);
     else if (a === 'share') shareTrack(t);
   };
@@ -803,27 +756,23 @@ function openSettings() {
     <label for="sCc">Country for search</label>
     <input type="text" id="sCc" value="${esc(CC())}" maxlength="2" placeholder="in" autocomplete="off">
     <div class="help">Two-letter code, e.g. in, us, gb.</div>
-    <label for="sGh">Sync with your laptop (GitHub token)</label>
-    <input type="password" id="sGh" value="${esc(S.ghToken)}" placeholder="ghp_…" autocomplete="off">
-    <div class="help"><a href="https://github.com/settings/tokens/new?scopes=gist,repo&description=Echo" target="_blank" rel="noopener">Create a token</a> (the <b>gist</b> and <b>repo</b> boxes are pre-ticked; pick "No expiration"), then paste it here, once per device. Likes, history and playlists sync through a private gist, and songs your laptop downloads are copied onto this device so they play offline. <span id="syncSt"></span></div>
+    <label>Your laptop</label>
+    <div class="help" id="lapSt">Checking…</div><div id="pairBox"></div>
     <div class="tog"><span>Copy songs from the laptop only on Wi-Fi</span><input type="checkbox" id="sWifi" ${S.wifiOnly ? 'checked' : ''}></div>
-    <label>Downloads</label>
-    <div class="help" id="hlp">Checking the download helper…</div>
     <div class="tog"><span>Play downloaded copy when available (works offline and in background)</span><input type="checkbox" id="sLoc" ${S.preferLocal ? 'checked' : ''}></div>
-    <div class="tog"><span>Download every song I listen to (past 30 seconds), using the download helper</span><input type="checkbox" id="sAdl" ${S.autoDl ? 'checked' : ''}></div>
+    <div class="tog"><span>Keep every song I like or listen to on this device</span><input type="checkbox" id="sAdl" ${S.autoDl ? 'checked' : ''}></div>
     <div class="bar"><button class="btn acc" id="sSave">Save</button><button class="btn ghost" id="sExp">Back up data</button><label class="btn ghost" style="margin:0;color:var(--tx)">Restore<input type="file" id="sImp" accept="application/json" hidden></label></div>
     <div class="bar"><button class="btn ghost" id="sClr">Clear listening history</button></div>
-    <label>Keep your keys safe</label>
-    <div class="help">Your token is saved on this device permanently (in two places, and the browser is asked not to clear them). If the browser's data ever gets wiped, open your restore link once and everything comes back. It's a private link, so keep it to yourself (e.g. in your notes).</div>
-    <div class="bar"><button class="btn ghost" id="sLink">Copy restore link</button></div>
-    <p class="help" style="margin-top:18px">Your history, likes, playlists and keys stay on your devices and your own private gist. Echo is not affiliated with YouTube or Spotify.</p>`);
-  helperUp().then(ok => { const h = $('#hlp'); if (h) h.innerHTML = ok ? '✓ Downloader is running on this device. Songs are saved to Downloads/Echo (Music/Echo on the laptop).' : S.ghToken && LAPTOP ? 'Songs come from your laptop: it downloads everything you like or play, and this device copies them in by itself. ' + '<a href="#" id="dlOpt">Other options</a>' : (store.get('helperSeen') ? 'Downloader not running right now. Tapping Download opens Termux to start it; press Back to return. ' : 'Downloads are not set up yet. ') + '<a href="#" id="dlOpt">Download setup</a>'; const o = $('#dlOpt'); if (o) o.onclick = e => { e.preventDefault(); helperSetup(null, 'audio'); }; });
-  { const st = $('#syncSt'), last = store.get('lastSync'), err = store.get('syncErr');
-    if (st && S.ghToken) st.innerHTML = '<br>' + (err ? '⚠ ' + esc(err) : last ? '✓ Synced ' + new Date(last).toLocaleString() : 'Not synced yet') + (LAPTOP ? ` · laptop ${esc(LAPTOP.name || '')} last checked in ${new Date(LAPTOP.at).toLocaleString()}` : '') + (STORE && STORE.inbox ? ` · ${Object.keys(STORE.inbox).filter(i => !DLX[i]).length} songs waiting to copy` : ''); }
-  $('#sLink', s).onclick = () => { const keys = { ghToken: S.ghToken, country: S.country }; navigator.clipboard.writeText(location.origin + location.pathname + '#restore=' + btoa(unescape(encodeURIComponent(JSON.stringify(keys))))).then(() => toast('Restore link copied')); };
+    <p class="help" style="margin-top:18px">Your likes, playlists, history and music stay on your own devices. Echo is not affiliated with YouTube or Spotify.</p>`);
+  const status = () => { const st = $('#lapSt'), last = store.get('lastSync'), err = store.get('syncErr'), ce = store.get('copyErr'); if (!st) return;
+    const left = wantedIds().filter(i => !DLX[i] && !NOKEEP.has(i)).length;
+    st.innerHTML = ONLAP ? `✓ This is your laptop. ${LAP.files.length} songs downloaded to Music/Echo.` : !PAIR ? 'Not connected. <a href="#" id="howC">How to connect</a> (once, no account)'
+      : (err ? `Laptop not reachable right now (${esc(err)}). ` : '✓ Connected. ') + (last ? 'Last synced ' + new Date(last).toLocaleString() + '. ' : '') + (left ? left + ' songs still to copy' + (ce ? ' (' + esc(ce) + ')' : '') + '.' : 'All songs are on this phone.');
+    const h = $('#howC'); if (h) h.onclick = e => { e.preventDefault(); connectHelp(); }; };
+  status(); onLaptop().then(ok => { ONLAP = ok; status(); const b = $('#pairBox'); if (ok && b) showPairing(b).catch(() => { b.innerHTML = '<p class="help">Couldn’t load the QR code. Check your connection.</p>'; }); else if (PAIR) syncNow().then(status); });
   $('#sSave', s).onclick = () => {
-    S.country = ($('#sCc').value.trim().toLowerCase().match(/^[a-z]{2}$/) || [''])[0]; S.ghToken = $('#sGh').value.trim(); S.wifiOnly = $('#sWifi').checked;
-    S.preferLocal = $('#sLoc').checked; S.autoDl = $('#sAdl').checked; saveS(); closeSheet(); toast('Saved'); if (S.ghToken) { store.del('syncErr'); syncNow().then(() => { const e = store.get('syncErr'); toast(e ? 'Sync: ' + e : 'Synced with your other devices'); renderView(); }); } renderView();
+    S.country = ($('#sCc').value.trim().toLowerCase().match(/^[a-z]{2}$/) || [''])[0]; S.wifiOnly = $('#sWifi').checked;
+    S.preferLocal = $('#sLoc').checked; S.autoDl = $('#sAdl').checked; saveS(); closeSheet(); toast('Saved'); renderView();
   };
   $('#sExp', s).onclick = () => {
     const data = {}; for (const k of store.keys()) if (!/^(yt|lrc):/.test(k)) data[k] = store.get(k);
@@ -834,8 +783,8 @@ function openSettings() {
 }
 
 /* ───────────────────────── views ───────────────────────── */
-const route = () => { const h = decodeURIComponent(location.hash.slice(1)) || 'search'; const [name, ...rest] = h.split('/'); return { name, arg: rest.join('/') }; };
-const go = h => { if (location.hash === '#' + h) renderView(); else location.hash = h; };
+const route = () => { const h = decodeURIComponent(location.hash.replace(KEY, '').slice(1)) || 'search'; const [name, ...rest] = h.split('/'); return { name, arg: rest.join('/') }; };
+const go = h => { if (location.hash.replace(KEY, '') === '#' + h) renderView(); else location.hash = h; };
 window.addEventListener('hashchange', () => { closeSheet(); renderView(); });
 window.addEventListener('popstate', () => { if ($('#np').classList.contains('open') && !(history.state && history.state.np)) closeNP(true); });
 const V = $('#view');
@@ -875,7 +824,7 @@ function viewSearch(q = '') {
     if (entered && ts[0]) resolveYT(ts[0]).catch(() => {}); // get the top result ready so it starts quickly
   };
   let deb; inp.oninput = () => { clearTimeout(deb); deb = setTimeout(() => { const s = inp.value.trim(); if (s) show(s, false); else { tok++; idle(); } }, 450); };
-  $('#sf').onsubmit = e => { e.preventDefault(); clearTimeout(deb); inp.blur(); const s = inp.value.trim(); if (s) { history.replaceState(null, '', '#search/' + encodeURIComponent(s)); show(s, true); } };
+  $('#sf').onsubmit = e => { e.preventDefault(); clearTimeout(deb); inp.blur(); const s = inp.value.trim(); if (s) { history.replaceState(null, '', '#search/' + encodeURIComponent(s)); keepKey(); show(s, true); } };
   sr.addEventListener('click', e => { const c = e.target.closest('[data-q]'); if (c) { inp.value = c.dataset.q; $('#sf').requestSubmit(); } });
   if (q) show(q, true); else idle();
 }
@@ -888,7 +837,8 @@ function viewLibrary() {
     <div class="row" data-go="list/dl"><div class="cov dl-cov">${ic('dl')}</div><div class="rm"><b>Downloads</b><span>Available offline · ${nd} ${nd === 1 ? 'item' : 'items'}</span></div></div>
     <div class="row" data-go="list/recent"><div class="cov hist-cov">${ic('clock')}</div><div class="rm"><b>Recently played</b><span>History</span></div></div>
     ${pls.map(([id, p]) => `<div class="row" data-go="list/pl:${esc(id)}">${p.ids[0] ? `<img src="${esc(thumb(p.ids[0]))}" alt="">` : `<div class="cov pl-cov">${ic('music')}</div>`}<div class="rm"><b>${esc(p.name)}</b><span>Playlist · ${p.ids.length} songs</span></div></div>`).join('')}
-    </div>`;
+    </div>${!PAIR && !ONLAP ? `<button class="note" id="lcon" style="width:100%;text-align:left"><b>Connect to your laptop</b><br>For downloads and sync. Once, no account.</button>` : ''}`;
+  const lc = $('#lcon'); if (lc) lc.onclick = connectHelp;
   $('#gear').onclick = openSettings;
   $('#lNew').onclick = () => { const n = prompt('Playlist name', 'My playlist #' + (pls.length + 1)); if (!n) return; const id = 'p' + Date.now().toString(36); PL[id] = { name: n, ids: [], at: Date.now() }; store.set('pl', PL); go('list/pl:' + id); };
   $('#ll').onclick = e => { const r = e.target.closest('[data-go]'); if (r) go(r.dataset.go); };
@@ -923,6 +873,7 @@ async function viewList(key) {
   const pd = $('#plDel'); if (pd) pd.onclick = () => { if (confirm('Delete “' + L.title + '”?')) { PL[L.plId] = { name: L.title, ids: [], at: Date.now(), del: true }; store.set('pl', PL); scheduleSync(); go('library'); } };
 }
 function renderView() {
+  keepKey();
   const r = route();
   $$('#tabs a').forEach(a => a.classList.toggle('on', a.dataset.tab === (r.name === 'list' || r.name === 'library' ? 'library' : 'search')));
   V.onclick = null; scrollTo(0, 0);
@@ -948,7 +899,7 @@ $('#shuf').onclick = () => {
 };
 $('#rep').onclick = () => { PS.repeat = (PS.repeat + 1) % 3; renderPlayer(); toast(['Repeat off', 'Repeat all', 'Repeat one'][PS.repeat], 1200); };
 $('#npLike').onclick = () => toggleLike(cur());
-$('#npDl').onclick = () => { const t = cur(); if (!t) return; if (String(t.id).startsWith('local:')) { toast('Already on your device'); return; } if (DLX[t.id]) { const sh = sheet(`<div class="grab"></div><h3>Downloaded</h3><button class="mi" data-k="rm">${ic('trash')}Remove download</button>`); sh.onclick = e => { if (e.target.closest('[data-k]')) { closeSheet(); removeLocal(t.id); } }; return; } download(t, 'audio'); };
+$('#npDl').onclick = () => { const t = cur(); if (!t) return; if (String(t.id).startsWith('local:')) { toast('Already on your device'); return; } if (DLX[t.id]) { const sh = sheet(`<div class="grab"></div><h3>Downloaded</h3><button class="mi" data-k="rm">${ic('trash')}Remove download</button>`); sh.onclick = e => { if (e.target.closest('[data-k]')) { closeSheet(); removeLocal(t.id); } }; return; } download(t); };
 $('#npShare').onclick = () => cur() && shareTrack(cur());
 $('#npQueue').onclick = openQueue;
 const seek = $('#seek');
@@ -959,24 +910,11 @@ document.addEventListener('keydown', e => { if (e.target.matches('input')) retur
 (() => { let y0 = null; const np = $('#np'); np.addEventListener('touchstart', e => { y0 = np.scrollTop <= 0 && !e.target.closest('#seek,.np-media') ? e.touches[0].clientY : null; }, { passive: true }); np.addEventListener('touchend', e => { if (y0 != null && e.changedTouches[0].clientY - y0 > 110) closeNP(); y0 = null; }, { passive: true }); })();
 
 pruneCache();
-// Keys never need re-entering: restore from a restore link, or from the IndexedDB copy if localStorage was cleared.
-(() => {
-  const m = location.hash.match(/^#restore=(.+)$/);
-  if (m) {
-    try { const k = JSON.parse(decodeURIComponent(escape(atob(decodeURIComponent(m[1]))))); for (const f of ['ghToken', 'country']) if (k[f]) S[f] = k[f]; saveS(); setTimeout(() => toast('Your keys are restored'), 300); } catch {}
-    history.replaceState(null, '', location.pathname + '#search');
-  }
-})();
-idb.kvGet('settings').then(saved => {
-  const hasLocal = !!localStorage.getItem('echo:settings');
-  if (saved && (!hasLocal || (!S.ghToken && saved.ghToken))) {
-    for (const f of ['ghToken', 'country']) if (!S[f] && saved[f]) S[f] = saved[f];
-    store.set('settings', S); if (cur()) loadLyrics(cur()); renderView();
-  } else if (hasLocal) saveS();
-}).catch(() => {});
+idb.kvGet('settings').then(saved => { if (saved && !localStorage.getItem('echo:settings')) { Object.assign(S, saved); delete S.ghToken; } saveS(); }).catch(() => {});
+for (const k of ['syncGist', 'inboxStore', 'laptop', 'helperSeen', 'pullNoted']) store.del(k);
 renderView();
 renderLyrics();
-// sync on start, every 3 minutes, and when the app goes to the background
-setTimeout(syncNow, 1500); setInterval(syncNow, 3 * 60e3);
-document.addEventListener('visibilitychange', () => { if (document.hidden) syncNow(); else scheduleSync(500); });
+// sync on start, every 3 minutes while open, and when you come back to the app
+setTimeout(syncNow, 800); setInterval(() => { if (!document.hidden || PS.playing) syncNow(); }, 3 * 60e3);
+document.addEventListener('visibilitychange', () => scheduleSync(document.hidden ? 0 : 500));
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});

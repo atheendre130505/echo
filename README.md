@@ -1,6 +1,6 @@
 # Echo
 
-A phone-first music player (audio only) that uses YouTube for its catalog. It runs as a static site on GitHub Pages, on your phone and your laptop. Your data stays on your devices and in your own private GitHub storage.
+A phone-first music player (audio only) that uses YouTube for its catalog. It runs as a static site on GitHub Pages, on your phone and your laptop. No account, no sign-in, no tokens. Your library stays on your own devices.
 
 - **Search, tap, play.** You search, Echo plays exactly that song. Nothing is recommended, suggested or queued by itself.
 - **The right upload, always.** Only official studio audio or the official music video is ever played (see below).
@@ -15,6 +15,8 @@ Search runs on Apple Music's catalog, so every result is a real released song wi
 
 - **Official studio audio**: exactly the song's title and, when known, its exact length (within about 4 seconds).
 - **The official music video**: on the artist's or the label's own channel, naming the song plus its singer or film, with a length that fits.
+
+Labels sometimes title uploads in Hindi or other Indian scripts. Those count only on the label's own channel with the exact length.
 
 Lyric channels, re-uploads, covers, live takes, remixes you didn't ask for, making-of clips, teasers and short cuts are refused. If no official upload is found, Echo says so instead of playing something else. If an upload turns out to have the wrong length or can't be played, Echo switches to the next official one. **⋯ → Wrong song? Find the right one** does the same on request. Either way your likes and playlists are updated too.
 
@@ -34,28 +36,17 @@ When you change a file later, increase the `?v=2` in `index.html` so phones load
 
 ## Phone + laptop: sync and offline songs
 
-The only key in Echo is one **GitHub token**. You enter it once per device in ⚙ Settings → Sync; the link there opens GitHub's token page with **gist** and **repo** pre-ticked, so just choose "No expiration". With it:
+**Connect once, nothing to type.** On the laptop, open Echo → ⚙ Settings. Scan the QR code with the phone's camera, open the link in Brave, then use Brave's menu → **Add to Home screen**. Always open Echo from that icon.
 
-- **Sync:** likes, history, playlists and recently played merge between your phone and laptop through a private gist (*Echo sync (private)*).
-- **Laptop downloads:** the **Echo laptop service** ([`echo_laptop.py`](echo_laptop.py)) runs in the background on the laptop and starts with Windows. It downloads every song you like, finish, or play without skipping, on any device, as MP3 into **Music/Echo** (yt-dlp + ffmpeg).
-- **Phone copies:** songs your phone doesn't have yet go into an inbox in your private **echo-music** repo. Echo on the phone copies them into its own storage, by default only on Wi-Fi. Once the phone has a song, the laptop removes it from the inbox, so GitHub only ever holds songs on their way to your phone (at most ~400).
-- **Download button:** tapping Download on the phone for a song you haven't played asks the laptop to fetch it, and it arrives a few minutes later.
+- **Sync:** likes, playlists and history are the same on both devices, usually within seconds.
+- **Downloads:** the laptop downloads every song you like, add to a playlist, listen to, or tap Download on, as MP3 into **Music/Echo**. The phone copies them into Echo, so they play without internet and with the screen locked.
+- **If the browser wipes Echo's data**, opening the home-screen icon brings everything back by itself.
 
-The laptop has to be on for new songs to arrive. Songs already on the phone play without it, and without internet.
+The laptop has to be on for new songs and sync. Copying songs needs both on the same Wi-Fi in most homes; likes and playlists sync from anywhere.
 
-**Laptop setup** (already done on this laptop): Python with `yt-dlp`, ffmpeg, and the GitHub CLI (`gh`) logged in. Copy `echo_dl.py` and `echo_laptop.py` into `~/.echo/` and add a Startup shortcut that runs `pythonw ~/.echo/echo_laptop.py`. The log is `~/.echo/laptop.log`.
+**How it works.** Both devices hold one random key, made on the laptop and carried in the QR code. It sits after the `#` in the address, which browsers never send to a server. Likes and playlists go through a free public message relay (EMQX, with HiveMQ as backup), encrypted with that key (AES-256-GCM), so the relay can't read them. Songs go straight from laptop to phone over an encrypted WebRTC connection and never through a server. The code is in [`link.js`](link.js) and [`echo_laptop.py`](echo_laptop.py). Anyone with the QR code or that address can open your library, so don't share them.
 
-**Your token is kept for good.** It's saved in two places on each device, and the browser is asked to keep its storage permanently. If one copy is lost, the other restores it silently. If all site data is ever wiped, **Settings → Copy restore link** gives you a private link that brings it back.
-
-Everything else (search, playback, lyrics) needs **no keys**. Keyless YouTube search goes through the free Jina reader (r.jina.ai), at about 20 searches a minute.
-
-### Optional: downloading on the phone itself (Termux)
-
-If you'd rather not depend on the laptop, the same downloader ([`echo_dl.py`](echo_dl.py)) can run on the phone in **Termux** (from F-Droid):
-```bash
-curl -fsSL https://atheendre130505.github.io/echo/setup.sh | bash
-```
-After that, tapping Download opens Termux for you when needed; press Back and the download continues.
+**Laptop setup** (already done on this laptop): `pip install yt-dlp aiortc cryptography paho-mqtt`, install ffmpeg, copy `echo_dl.py` and `echo_laptop.py` into `~/.echo/`, and run `echo_laptop.py` at login. The log is `~/.echo/laptop.log`.
 
 ## Brave tips
 
@@ -69,5 +60,4 @@ After that, tapping Download opens Termux for you when needed; press Back and th
 
 - Some official videos have playback outside YouTube turned off. Echo tries the next official upload; if there is none, that song can't be streamed.
 - Downloading from YouTube is against YouTube's Terms of Service. Use it for your own personal listening.
-- Storing music in a private GitHub repo is outside what GitHub is meant for. It's private, personal and kept small, but it's your call.
 - Echo is not affiliated with YouTube or Spotify.

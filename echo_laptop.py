@@ -1,45 +1,48 @@
 #!/usr/bin/env python3
-"""Echo laptop service.
+"""Echo laptop service. No accounts, no tokens.
 
-Runs on your laptop (starts with Windows) and:
-  1. Reads your Echo likes, listening history and download requests from your
-     private sync gist (the phone and the laptop both write to it).
-  2. Downloads every one of those songs as MP3 into Music/Echo (yt-dlp).
-  3. Puts the MP3s your phone doesn't have yet into an "inbox" in your private
-     GitHub repo (echo-music, branch "inbox"). Echo on the phone downloads them
-     from there into its own storage, so they play offline. Once the phone reports
-     it has a song, it's removed from the inbox again, so the repo only ever holds
-     songs that are still on their way to the phone.
-  4. Serves the files to Echo in this laptop's own browser (127.0.0.1:8977).
+Runs in the background on the laptop (starts with Windows) and:
+  1. Keeps the shared copy of your likes, playlists and history (~/.echo/state.json).
+  2. Downloads every song you like, play or ask for as MP3 into Music/Echo (yt-dlp).
+  3. Syncs with your phone. Both hold one random pairing key (the phone gets it once,
+     by opening the link in the QR code). Messages travel through a public MQTT relay,
+     encrypted with that key (AES-256-GCM), so the relay only ever sees noise.
+  4. Sends songs straight to the phone over an encrypted WebRTC connection,
+     device to device. Music never passes through the relay or any server.
+  5. Serves Echo in this laptop's own browser (127.0.0.1:8977).
 
-Needs: Python with yt-dlp, ffmpeg (for MP3) and the GitHub CLI (gh) logged in
-with the "gist" and "repo" scopes. Logs go to ~/.echo/laptop.log.
+Needs: Python with yt-dlp, aiortc, cryptography and paho-mqtt, plus ffmpeg for MP3.
+Log: ~/.echo/laptop.log.   The browser half of the protocol is link.js.
 """
+import asyncio
 import base64
+import gzip
+import hashlib
 import json
 import os
+import re
 import secrets
+import struct
 import subprocess
 import sys
 import threading
 import time
-import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import echo_dl  # noqa: E402
 
-HOME = Path.home() / '.echo'
-MUSIC = Path.home() / 'Music' / 'Echo'
-CFG = HOME / 'config.json'
-LOG = HOME / 'laptop.log'
-PORT = 8977
-GIST_DESC = 'Echo sync (private)'
-GIST_FILE = 'echo-sync.json'
-REPO_NAME = 'echo-music'
-INBOX_MAX = 400          # songs waiting for the phone at most (about 2 GB)
-NOWIN = 0x08000000 if os.name == 'nt' else 0  # don't flash console windows
+HOME = Path(os.environ.get('ECHO_HOME') or Path.home() / '.echo')
+MUSIC = Path(os.environ.get('ECHO_MUSIC') or Path.home() / 'Music' / 'Echo')
+PORT = int(os.environ.get('ECHO_PORT') or 8977)
+CFG, STATE, LOG = HOME / 'config.json', HOME / 'state.json', HOME / 'laptop.log'
+SITE = 'https://atheendre130505.github.io'
+BROKERS = [('broker.emqx.io', 8084, '/mqtt'), ('broker.hivemq.com', 8884, '/mqtt')]
+STUN = ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478']
+PART = 40_000                      # bytes per relay message
+LOCK = threading.RLock()
+WAKE = threading.Event()           # new state: look for songs to download now
 
 
 def log(*a):
@@ -51,202 +54,284 @@ def log(*a):
             f.write(line + '\n')
     except Exception:
         pass
-    try:
-        if sys.stdout:
-            print(line, flush=True)
-    except Exception:
-        pass
 
 
-def load_cfg():
-    HOME.mkdir(parents=True, exist_ok=True)
-    c = json.loads(CFG.read_text()) if CFG.exists() else {}
-    c.setdefault('blobs', {})          # video id -> blob sha already uploaded to the inbox
-    return c
+def write_json(path, obj):
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps(obj, separators=(',', ':'), ensure_ascii=False), encoding='utf-8')
+    os.replace(tmp, path)          # never leaves a half-written file
 
 
-def save_cfg(c):
-    CFG.write_text(json.dumps(c, indent=1))
+# ---------- shared state ----------
+class State:
+    def __init__(self):
+        HOME.mkdir(parents=True, exist_ok=True)
+        MUSIC.mkdir(parents=True, exist_ok=True)
+        self.cfg = json.loads(CFG.read_text(encoding='utf-8')) if CFG.exists() else {}
+        if not self.cfg.get('pair'):
+            self.cfg['pair'] = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip('=')
+            self.save_cfg()
+        if STATE.exists():
+            d = json.loads(STATE.read_text(encoding='utf-8'))
+            self.rev, self.data = d['rev'], d['state']
+        else:
+            self.rev, self.data = 1, self.import_old()
+            self.save()
 
-
-# ---------- GitHub (through the gh CLI, which holds the login) ----------
-def gh(*args, data=None):
-    r = subprocess.run(['gh', 'api', *args] + (['--input', '-'] if data is not None else []),
-                       input=json.dumps(data) if data is not None else None,
-                       capture_output=True, text=True, encoding='utf-8', creationflags=NOWIN, timeout=300)
-    if r.returncode:
-        raise RuntimeError('gh ' + args[0] + ': ' + (r.stderr or r.stdout)[:200])
-    return json.loads(r.stdout) if r.stdout.strip() else None
-
-
-def me(c):
-    if not c.get('user'):
-        c['user'] = gh('user')['login']
-        save_cfg(c)
-    return c['user']
-
-
-def find_gist(c):
-    if c.get('gist'):
-        return c['gist']
-    for g in gh('gists?per_page=100') or []:
-        if g.get('description') == GIST_DESC and GIST_FILE in g.get('files', {}):
-            c['gist'] = g['id']
-            break
-    else:
-        c['gist'] = gh('gists', '--method', 'POST', data={'description': GIST_DESC, 'public': False, 'files': {GIST_FILE: {'content': json.dumps({'v': 1})}}})['id']
-        log('created sync gist', c['gist'])
-    save_cfg(c)
-    return c['gist']
-
-
-def read_gist(gid):
-    g = gh('gists/' + gid)
-    f = g['files'].get(GIST_FILE) or {}
-    text = f.get('content') or '{}'
-    if f.get('truncated') and f.get('raw_url'):
-        text = urllib.request.urlopen(f['raw_url'], timeout=60).read().decode('utf-8')
-    try:
-        return json.loads(text)
-    except Exception:
-        return {}
-
-
-def write_gist(gid, data):
-    gh('gists/' + gid, '--method', 'PATCH', data={'files': {GIST_FILE: {'content': json.dumps(data, separators=(',', ':'))}}})
-
-
-def ensure_repo(c):
-    repo = f'{me(c)}/{REPO_NAME}'
-    try:
-        gh('repos/' + repo)
-    except Exception:
-        gh('user/repos', '--method', 'POST', data={'name': REPO_NAME, 'private': True, 'description': 'Private MP3 inbox for the Echo app (personal use)', 'auto_init': True})
-        log('created private repo', repo)
-    return repo
-
-
-# ---------- what you want on your devices ----------
-def wanted(data):
-    """Songs you liked, finished, played without skipping, or asked to download, newest first."""
-    likes = {i for i, v in (data.get('likes') or {}).items() if v and v[0]}
-    skipped, played, order = set(), set(), []
-    for e in data.get('ev') or []:
-        i, k = e[0], e[2]
-        if k == 'skip':
-            skipped.add(i)
-        elif k in ('done', 'play', 'pick'):
-            played.add(i)
-            if k == 'done':
-                skipped.discard(i)
-        order.append(i)
-    req = {i for ids in (data.get('req') or {}).values() for i in ids}
-    ids = likes | req | {i for i in played if i not in skipped}
-    rank = {i: n for n, i in enumerate(order)}
-    return sorted((i for i in ids if echo_dl.ID_RE.match(i or '')), key=lambda i: (i not in req, -rank.get(i, 1e9)))
-
-
-def on_all_phones(data):
-    """Songs every phone (devices without their own downloader) already has."""
-    phones = [set(d.get('ids') or []) for d in (data.get('have') or {}).values() if not d.get('local')]
-    return set.intersection(*phones) if phones else set()
-
-
-# ---------- the inbox ----------
-def update_inbox(c, repo, data):
-    """Upload songs the phone still needs and point the inbox branch at exactly that set."""
-    done = on_all_phones(data)
-    offer = [i for i in wanted(data) if i not in done and echo_dl.existing(i, str(MUSIC))][:INBOX_MAX]
-    inbox = {}
-    for i in offer:
-        if i not in c['blobs']:
-            path = echo_dl.existing(i, str(MUSIC))
-            with open(path, 'rb') as f:
-                content = base64.b64encode(f.read()).decode()
-            c['blobs'][i] = gh(f'repos/{repo}/git/blobs', '--method', 'POST', data={'content': content, 'encoding': 'base64'})['sha']
-            save_cfg(c)
-            log('uploaded to inbox', os.path.basename(path))
-        inbox[i] = c['blobs'][i]
-    cur = (data.get('store') or {}).get('inbox') or {}
-    if inbox == cur and (data.get('store') or {}).get('repo') == repo:
-        return False
-    # a fresh commit with no history each time, so removed songs don't pile up in the repo
-    if not c.get('readme_blob'):
-        c['readme_blob'] = gh(f'repos/{repo}/git/blobs', '--method', 'POST', data={'content': 'Songs waiting to be copied to Echo on your phone. Managed automatically.\n', 'encoding': 'utf-8'})['sha']
-    tree = [{'path': 'README.md', 'mode': '100644', 'type': 'blob', 'sha': c['readme_blob']}]
-    tree += [{'path': f'{i}.mp3', 'mode': '100644', 'type': 'blob', 'sha': sha} for i, sha in inbox.items()]
-    t = gh(f'repos/{repo}/git/trees', '--method', 'POST', data={'tree': tree})['sha']
-    commit = gh(f'repos/{repo}/git/commits', '--method', 'POST', data={'message': f'inbox: {len(inbox)} songs', 'tree': t, 'parents': []})['sha']
-    try:
-        gh(f'repos/{repo}/git/refs/heads/inbox', '--method', 'PATCH', data={'sha': commit, 'force': True})
-    except Exception:
-        gh(f'repos/{repo}/git/refs', '--method', 'POST', data={'ref': 'refs/heads/inbox', 'sha': commit})
-    for i in list(c['blobs']):
-        if i not in inbox:
-            del c['blobs'][i]   # gone from the inbox; GitHub cleans up the file
-    save_cfg(c)
-    data['store'] = {'repo': repo, 'inbox': inbox}
-    log(f'inbox now has {len(inbox)} songs')
-    return True
-
-
-def sync_loop(c):
-    gid = repo = None
-    while True:
+    def import_old(self):
+        """Once: carry over likes, playlists and history from the old GitHub gist, if there was one."""
+        gid = self.cfg.get('gist')
+        if not gid:
+            return {'v': 2}
         try:
-            gid = gid or find_gist(c)
-            repo = repo or ensure_repo(c)
-            data = read_gist(gid)
-            # a video that keeps failing (deleted, private) is tried 3 times, then once a week
-            fails = c.setdefault('fails', {})
-            todo = [i for i in wanted(data) if not echo_dl.existing(i, str(MUSIC))
+            r = subprocess.run(['gh', 'api', 'gists/' + gid], capture_output=True, text=True, encoding='utf-8', timeout=60, creationflags=0x08000000 if os.name == 'nt' else 0)
+            old = json.loads(json.loads(r.stdout)['files']['echo-sync.json']['content'])
+            log('imported', len(old.get('likes') or {}), 'likes and', len(old.get('ev') or []), 'plays from the old sync')
+            return {'v': 2, **{k: old[k] for k in ('likes', 'ev', 'pl', 'meta', 'recent', 'req') if old.get(k)}}
+        except Exception as e:
+            log('nothing imported from the old sync:', str(e)[:120])
+            return {'v': 2}
+
+    def save(self):
+        write_json(STATE, {'rev': self.rev, 'state': self.data})
+
+    def save_cfg(self):
+        write_json(CFG, self.cfg)
+
+    def files(self):
+        return sorted({m.group(1) for f in os.listdir(MUSIC) if (m := re.search(r'\[([\w-]{11})\]\.(mp3|m4a|webm|opus)$', f))})
+
+    def get(self):
+        with LOCK:
+            return {'rev': self.rev, 'state': self.data, 'files': self.files(), 'name': os.environ.get('COMPUTERNAME', 'laptop')}
+
+    def put(self, msg):
+        """Devices merge on their side; a write based on an outdated copy is refused and retried."""
+        with LOCK:
+            if msg.get('base') != self.rev or not isinstance(msg.get('state'), dict):
+                return {'conflict': True, 'rev': self.rev}
+            self.rev, self.data = self.rev + 1, msg['state']
+            self.save()
+        WAKE.set()
+        return {'rev': self.rev}
+
+
+# ---------- which songs to download ----------
+def wanted(d):
+    """Liked, in a playlist, asked for, finished, or played without skipping. Requests first, then newest."""
+    likes = {i for i, v in (d.get('likes') or {}).items() if v and v[0]}
+    lists = {i for p in (d.get('pl') or {}).values() if not p.get('del') for i in p.get('ids') or []}
+    req = {i for ids in (d.get('req') or {}).values() for i in ids}
+    last, order = {}, {}
+    for n, e in enumerate(d.get('ev') or []):
+        if e[2] == 'skip':
+            last[e[0]] = False
+        elif e[2] in ('play', 'done', 'pick'):
+            last[e[0]] = True
+        order[e[0]] = n
+    ids = likes | lists | req | {i for i, keep in last.items() if keep}
+    return sorted((i for i in ids if echo_dl.ID_RE.match(i or '')), key=lambda i: (i not in req, -order.get(i, 1e9)))
+
+
+def download_loop(st):
+    fails = st.cfg.setdefault('fails', {})   # deleted/private videos: 3 tries, then once a week
+    while True:
+        WAKE.clear()
+        try:
+            todo = [i for i in wanted(st.get()['state']) if not echo_dl.existing(i, str(MUSIC))
                     and (fails.get(i, [0, 0])[0] < 3 or time.time() - fails[i][1] > 7 * 86400)]
             if todo:
-                log(f'{len(todo)} songs to download')
-            for i in todo[:25]:  # a batch per round; the next round continues
+                log(len(todo), 'songs to download')
+            for i in todo[:10]:              # then look again, so new requests go first
                 try:
-                    path, _ = echo_dl.download(i, 'audio', str(MUSIC))
-                    log('downloaded', os.path.basename(path))
+                    log('downloaded', os.path.basename(echo_dl.download(i, 'audio', str(MUSIC))[0]))
                     fails.pop(i, None)
                 except Exception as e:
                     log('download failed', i, str(e)[:160])
                     fails[i] = [fails.get(i, [0, 0])[0] + 1, time.time()]
-                save_cfg(c)
-                time.sleep(2)
-            data = read_gist(gid)  # fresh copy before writing back
-            changed = update_inbox(c, repo, data)
-            laptop = {'name': os.environ.get('COMPUTERNAME', 'laptop'), 'at': int(time.time() * 1000)}
-            if changed or time.time() * 1000 - (data.get('laptop') or {}).get('at', 0) > 10 * 60e3:
-                data['laptop'] = laptop
-                write_gist(gid, data)
+                st.save_cfg()
+                time.sleep(1)
+            if todo:
+                continue
         except Exception as e:
-            log('sync error:', e)
-        time.sleep(90)
+            log('download loop:', e)
+        WAKE.wait(600)
 
 
 # ---------- Echo in this laptop's own browser ----------
 class Handler(echo_dl.Handler):
     out = str(MUSIC)
+    st = None
 
-    def authorized(self, q):  # only this laptop's own browser can reach 127.0.0.1
-        return True
+    def allowed(self):
+        """Only Echo itself may talk to this service, not other websites open in the browser."""
+        host = (self.headers.get('Host') or '').split(':')[0]
+        origin = self.headers.get('Origin')
+        return host in ('127.0.0.1', 'localhost') and bool(origin) and (origin == SITE or bool(re.fullmatch(r'http://(localhost|127\.0\.0\.1)(:\d+)?', origin)))
+
+    def _cors(self):
+        if self.allowed():
+            self.send_header('Access-Control-Allow-Origin', self.headers['Origin'])
+            self.send_header('Vary', 'Origin')
+            self.send_header('Access-Control-Allow-Private-Network', 'true')
+            self.send_header('Access-Control-Allow-Local-Network', 'true')
+            self.send_header('Access-Control-Allow-Headers', 'Content-Type')
+            self.send_header('Access-Control-Expose-Headers', 'Content-Length')
+
+    def do_GET(self):
+        path = self.path.split('?')[0]
+        if not self.allowed():
+            return self._json(403, {'error': 'Echo only'})
+        if path == '/ping':
+            return self._json(200, {'ok': True, 'app': 'echo-dl', 'laptop': True})
+        if path == '/state':
+            return self._json(200, self.st.get())
+        if path == '/pair':
+            return self._json(200, {'pair': self.st.cfg['pair']})
+        return super().do_GET()
+
+    def do_POST(self):
+        if not self.allowed() or self.path != '/state':
+            return self._json(403, {'error': 'Echo only'})
+        try:
+            body = self.rfile.read(min(int(self.headers.get('Content-Length') or 0), 20_000_000))
+            return self._json(200, self.st.put(json.loads(body)))
+        except Exception as e:
+            return self._json(400, {'error': str(e)[:100]})
 
     def log_message(self, *a):
         pass
 
 
-def serve():
-    MUSIC.mkdir(parents=True, exist_ok=True)
-    ThreadingHTTPServer(('127.0.0.1', PORT), Handler).serve_forever()
+# ---------- the phone ----------
+class Link:
+    """Encrypted request/reply over MQTT relays, and songs over WebRTC."""
+
+    def __init__(self, st, loop):
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        raw = base64.urlsafe_b64decode(st.cfg['pair'] + '=')
+        self.st, self.loop = st, loop
+        self.topic = 'echo/' + hashlib.sha256(b'topic' + raw).hexdigest()[:40]
+        self.aes = AESGCM(hashlib.sha256(b'key' + raw).digest())
+        self.parts, self.pcs = {}, set()
+
+    def seal(self, hdr, body):
+        h = json.dumps(hdr).encode()
+        iv = secrets.token_bytes(12)
+        return iv + self.aes.encrypt(iv, struct.pack('>H', len(h)) + h + body, None)
+
+    def open(self, data):
+        p = self.aes.decrypt(data[:12], data[12:], None)   # raises unless it was made with our key
+        n = struct.unpack('>H', p[:2])[0]
+        return json.loads(p[2:2 + n]), p[2 + n:]
+
+    def start(self):
+        import paho.mqtt.client as mqtt
+        for host, port, path in BROKERS:
+            c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, transport='websockets', client_id='e' + secrets.token_hex(8))
+            c.ws_set_options(path=path)
+            c.tls_set()
+            c.reconnect_delay_set(2, 60)
+            c.on_connect = lambda c, *a, h=host: (c.subscribe(self.topic + '/l'), log('relay ready:', h))
+            c.on_message = lambda c, u, m: self.loop.call_soon_threadsafe(self.message, c, m.payload)
+            c.connect_async(host, port, 45)
+            c.loop_start()
+
+    def message(self, client, payload):
+        try:
+            hdr, body = self.open(payload)
+            dev, rid, i, n = str(hdr['from']), str(hdr['id']), int(hdr['i']), int(hdr['n'])
+            if not re.fullmatch(r'\w{1,24}', dev) or not 0 <= i < n <= 500:
+                return
+        except Exception:
+            return
+        now = time.time()
+        self.parts = {k: v for k, v in self.parts.items() if now - v[0] < 60}
+        got = self.parts.setdefault((dev, rid), (now, {}))[1]
+        got[i] = body
+        if len(got) == n:
+            del self.parts[(dev, rid)]
+            msg = json.loads(gzip.decompress(b''.join(got[k] for k in range(n))))
+            self.loop.create_task(self.answer(client, dev, rid, hdr.get('op'), msg))
+
+    async def answer(self, client, dev, rid, op, msg):
+        try:
+            if op == 'get':
+                out = await asyncio.to_thread(self.st.get)
+            elif op == 'put':
+                out = await asyncio.to_thread(self.st.put, msg)
+            elif op == 'offer':
+                out = await self.offer(msg)
+            else:
+                return
+        except Exception as e:
+            log('request', op, 'failed:', str(e)[:160])
+            out = {'error': str(e)[:160]}
+        z = gzip.compress(json.dumps(out, ensure_ascii=False).encode())
+        n = max(1, -(-len(z) // PART))
+        for i in range(n):
+            client.publish(f'{self.topic}/c/{dev}', self.seal({'id': rid, 'i': i, 'n': n}, z[i * PART:(i + 1) * PART]))
+
+    async def offer(self, msg):
+        from aiortc import RTCConfiguration, RTCIceServer, RTCPeerConnection, RTCSessionDescription
+        pc = RTCPeerConnection(RTCConfiguration([RTCIceServer(urls=STUN)]))
+        self.pcs.add(pc)
+
+        @pc.on('connectionstatechange')
+        async def changed():
+            if pc.connectionState in ('failed', 'closed', 'disconnected'):
+                self.pcs.discard(pc)
+                await pc.close()
+
+        @pc.on('datachannel')
+        def channel(ch):
+            log('phone connected directly')
+            q = asyncio.Queue()
+            ch.on('message', lambda m: q.put_nowait(m))
+            self.loop.create_task(self.send_songs(pc, ch, q))
+
+        await pc.setRemoteDescription(RTCSessionDescription(msg['sdp'], 'offer'))
+        await pc.setLocalDescription(await pc.createAnswer())
+        return {'sdp': pc.localDescription.sdp}
+
+    async def send_songs(self, pc, ch, q):
+        while pc in self.pcs:
+            try:
+                m = await asyncio.wait_for(q.get(), 30)
+            except asyncio.TimeoutError:
+                continue
+            try:
+                vid = json.loads(m)['get']
+                path = echo_dl.existing(vid, str(MUSIC)) if echo_dl.ID_RE.match(vid) else None
+                if not path:
+                    ch.send(json.dumps({'id': vid, 'size': 0}))
+                    continue
+                data = await asyncio.to_thread(Path(path).read_bytes)
+                ch.send(json.dumps({'id': vid, 'size': len(data), 'type': echo_dl.MIME.get(os.path.splitext(path)[1].lower(), 'audio/mpeg')}))
+                for o in range(0, len(data), 16384):
+                    while ch.bufferedAmount > 1_000_000 and ch.readyState == 'open':
+                        await asyncio.sleep(0.005)
+                    if ch.readyState != 'open':
+                        return
+                    ch.send(data[o:o + 16384])
+                log('sent to phone:', os.path.basename(path))
+            except Exception as e:
+                log('sending failed:', str(e)[:160])
 
 
-def main():
-    c = load_cfg()
-    c.pop('key', None)
-    log('Echo laptop service starting; music folder:', MUSIC)
-    threading.Thread(target=serve, daemon=True).start()
-    sync_loop(c)
+async def main():
+    try:
+        server = ThreadingHTTPServer(('127.0.0.1', PORT), Handler)
+    except OSError:
+        return                               # already running
+    st = Handler.st = State()
+    log('Echo laptop service started; music folder:', MUSIC)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    if not os.environ.get('ECHO_NO_DOWNLOADS'):
+        threading.Thread(target=download_loop, args=(st,), daemon=True).start()
+    Link(st, asyncio.get_running_loop()).start()
+    await asyncio.Event().wait()
 
 
 if __name__ == '__main__':
-    main()
+    asyncio.run(main())
