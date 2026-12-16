@@ -9,7 +9,9 @@ Runs in the background on the laptop (starts with Windows) and:
      encrypted with that key (AES-256-GCM), so the relay only ever sees noise.
   4. Sends songs straight to the phone over an encrypted WebRTC connection,
      device to device. Music never passes through the relay or any server.
-  5. Serves Echo in this laptop's own browser (127.0.0.1:8977).
+  5. Serves Echo itself at http://127.0.0.1:8977 for this laptop's browser (browsers
+     don't let the public site talk to programs on the same computer). The page is
+     fetched from the live site, so it stays up to date, and works offline too.
 
 Needs: Python with yt-dlp, aiortc, cryptography and paho-mqtt, plus ffmpeg for MP3.
 Log: ~/.echo/laptop.log.   The browser half of the protocol is link.js.
@@ -27,6 +29,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs
@@ -41,6 +44,8 @@ CFG, STATE, LOG = HOME / 'config.json', HOME / 'state.json', HOME / 'laptop.log'
 SITE = 'https://atheendre130505.github.io'
 BROKERS = [('broker.emqx.io', 8084, '/mqtt'), ('broker.hivemq.com', 8884, '/mqtt')]
 STUN = ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478']
+PAGES = {'/': ('index.html', 'text/html; charset=utf-8'), '/app.js': ('app.js', 'text/javascript; charset=utf-8'), '/link.js': ('link.js', 'text/javascript; charset=utf-8'),
+         '/style.css': ('style.css', 'text/css; charset=utf-8'), '/icon.svg': ('icon.svg', 'image/svg+xml'), '/manifest.webmanifest': ('manifest.webmanifest', 'application/manifest+json')}
 PART = 40_000                      # bytes per relay message
 LOCK = threading.RLock()
 WAKE = threading.Event()           # new state: look for songs to download now
@@ -180,10 +185,14 @@ class Handler(echo_dl.Handler):
         """Only Echo itself may talk to this service, not other websites open in the browser."""
         host = (self.headers.get('Host') or '').split(':')[0]
         origin = self.headers.get('Origin')
-        return host in ('127.0.0.1', 'localhost') and bool(origin) and (origin == SITE or bool(re.fullmatch(r'http://(localhost|127\.0\.0\.1)(:\d+)?', origin)))
+        if host not in ('127.0.0.1', 'localhost'):
+            return False
+        if not origin:                       # the page this service serves
+            return self.headers.get('Sec-Fetch-Site') == 'same-origin'
+        return bool(origin == SITE or bool(re.fullmatch(r'http://(localhost|127\.0\.0\.1)(:\d+)?', origin)))
 
     def _cors(self):
-        if self.allowed():
+        if self.headers.get('Origin') and self.allowed():
             self.send_header('Access-Control-Allow-Origin', self.headers['Origin'])
             self.send_header('Vary', 'Origin')
             self.send_header('Access-Control-Allow-Private-Network', 'true')
@@ -193,6 +202,8 @@ class Handler(echo_dl.Handler):
 
     def do_GET(self):
         path = self.path.split('?')[0]
+        if path in PAGES and (self.headers.get('Host') or '').split(':')[0] in ('127.0.0.1', 'localhost'):
+            return self.page(*PAGES[path])
         if not self.allowed():
             return self._json(403, {'error': 'Echo only'})
         if path == '/ping':
@@ -207,6 +218,24 @@ class Handler(echo_dl.Handler):
         if path == '/pair':
             return self._json(200, {'pair': self.st.cfg['pair']})
         return super().do_GET()
+
+    def page(self, name, kind):
+        local = HOME / 'site' / name
+        try:
+            req = urllib.request.Request(f'{SITE}/echo/{name}?t={int(time.time() // 60)}', headers={'User-Agent': 'Echo laptop'})
+            body = urllib.request.urlopen(req, timeout=6).read()
+            local.parent.mkdir(exist_ok=True)
+            local.write_bytes(body)
+        except Exception:
+            if not local.exists():
+                return self._json(503, {'error': 'offline, and no saved copy yet'})
+            body = local.read_bytes()
+        self.send_response(200)
+        self.send_header('Content-Type', kind)
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-cache')
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_POST(self):
         if not self.allowed() or self.path != '/state':

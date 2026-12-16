@@ -24,7 +24,7 @@ When you change a file later, increase the `?v=2` in `index.html` so phones load
 
 ## Phone + laptop: sync and offline songs
 
-**Connect once, nothing to type.** On the laptop, open Echo → ⚙ Settings. Scan the QR code with the phone's camera, open the link in Brave, then use Brave's menu → **Add to Home screen**. Always open Echo from that icon.
+**Connect once, nothing to type.** On the laptop, open Echo at **http://127.0.0.1:8977** (the Echo icon on the desktop) → ⚙ Settings. The laptop uses that address instead of the public site because browsers don't let a public site talk to programs on the same computer. Scan the QR code with the phone's camera, open the link in Brave, then use Brave's menu → **Add to Home screen**. Always open Echo from that icon.
 
 - **Sync:** likes, playlists and history are the same on both devices, usually within seconds.
 - **Downloads:** the laptop downloads every song you like, add to a playlist, listen to, or tap Download on, as MP3 into **Music/Echo**. The phone copies them into Echo, so they play without internet and with the screen locked.

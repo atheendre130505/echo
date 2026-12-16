@@ -138,7 +138,8 @@ window.onYouTubeIframeAPIReady = () => {
 /* YouTube search, no key. The laptop answers fastest (yt-dlp); without it, the free
    Jina reader renders youtube.com/results and returns it as text. */
 const parseDur = s => s ? String(s).split(':').reduce((a, b) => a * 60 + +b, 0) : 0;
-async function jinaSearch(q) {
+async function jinaSearch(q) { const l = await jinaPage(q); return l.length ? l : jinaPage(q); } // it sometimes returns an empty page
+async function jinaPage(q) {
   const r = await fetch('https://r.jina.ai/https://www.youtube.com/results?search_query=' + encodeURIComponent(q), { headers: { 'X-Timeout': '12', 'X-Wait-For-Selector': 'ytd-video-renderer' } });
   if (!r.ok) throw new Error(r.status === 429 ? 'Too many searches, wait a minute' : 'search service ' + r.status);
   const md = await r.text(), out = [], seen = new Set();
@@ -392,7 +393,8 @@ const DEV = store.get('dev') || (() => { const d = 'd' + Math.random().toString(
 const REQ = new Set(store.get('dlReq', []));          // songs this device asked the laptop to download
 const NOKEEP = new Set(store.get('noKeep', []));      // downloads you removed here: don't copy them back
 let PAIR = store.get('pair', ''), LAP = store.get('lap', { name: '', files: [] });
-let ONLAP = false;                                    // this browser runs on the laptop itself
+const ONLAP_PAGE = location.port === '8977';
+let ONLAP = ONLAP_PAGE;                                    // this browser runs on the laptop itself
 let syncT = null, syncing = null;
 const KEY = /~([\w-]{43})$/;
 (() => { const m = location.hash.match(KEY) || location.hash.match(/^#pair=([\w-]{43})$/); if (m && m[1] !== PAIR) { PAIR = m[1]; store.set('pair', PAIR); LAP = { name: '', files: [] }; } if (/^#pair=/.test(location.hash)) history.replaceState(null, '', '#library'); })();
@@ -501,7 +503,7 @@ const idb = (() => {
     kvGet: k => tx('kv', 'readonly', s => s.get(k)), kvSet: (k, v) => tx('kv', 'readwrite', s => s.put(v, k)),
   };
 })();
-const HELPER = 'http://127.0.0.1:8977';
+const HELPER = location.port === '8977' ? location.origin : 'http://127.0.0.1:8977'; // the laptop's own copy of Echo, or the live site
 async function onLaptop() {
   if (/Android|iPhone|iPad/i.test(navigator.userAgent)) return false;
   try { const c = new AbortController(); setTimeout(() => c.abort(), 1500); const r = await fetch(HELPER + '/ping', { signal: c.signal }); return r.ok && !!(await r.json()).laptop; } catch { return false; }
@@ -550,7 +552,7 @@ async function downloadHistory() {
 }
 function connectHelp() {
   sheet(`<div class="grab"></div><h3>Connect to your laptop</h3><p class="muted small">Your laptop downloads the songs and keeps everything in sync. Connect once, no account needed:</p>
-    <ol class="steps"><li>On the laptop, open Echo and go to <b>Settings</b>. A QR code is shown.</li><li>Scan it with this phone's camera and open the link in Brave.</li><li>In Brave's menu tap <b>Add to Home screen</b>, and use that icon from then on.</li></ol>`);
+    <ol class="steps"><li>On the laptop, open Echo with the <b>Echo</b> icon on the desktop and go to <b>Settings</b>. A QR code is shown.</li><li>Scan it with this phone's camera and open the link in Brave.</li><li>In Brave's menu tap <b>Add to Home screen</b>, and use that icon from then on.</li></ol>`);
 }
 async function showPairing(box) {
   const { pair } = await (await fetch(HELPER + '/pair')).json(), url = 'https://atheendre130505.github.io/echo/#pair=' + pair;
@@ -798,6 +800,7 @@ for (const k of ['syncGist', 'inboxStore', 'laptop', 'helperSeen', 'pullNoted'])
 renderView();
 renderLyrics();
 // sync on start, every 3 minutes while open, and when you come back to the app
+if (ONLAP_PAGE && location.hash === '#connect') { history.replaceState(null, '', '#library'); renderView(); setTimeout(openSettings, 300); }
 setTimeout(syncNow, 800); setInterval(() => { if (!document.hidden || PS.playing) syncNow(); }, 3 * 60e3);
 document.addEventListener('visibilitychange', () => scheduleSync(document.hidden ? 0 : 500));
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
