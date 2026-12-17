@@ -22,15 +22,14 @@ When you change a file later, increase the `?v=2` in `index.html` so phones load
 
 ## Phone + laptop: sync and offline songs
 
-**Connect once with a short code.** On the laptop, open Echo at **http://localhost:8977** (the Echo icon on the desktop) → ⚙ Settings. The laptop uses that address instead of the public site because browsers don't let a public site talk to programs on the same computer. It shows an 8-character code. On the phone, open Echo → ⚙ → **Connect** and type it, then use Brave's menu → **Add to Home screen**. Always open Echo from that icon.
+**Nothing to set up.** Echo on the phone finds the laptop by itself whenever the laptop is on (Echo's service starts with Windows). On the laptop, open Echo at **http://localhost:8977** (the Echo icon on the desktop).
 
-- **Sync:** your playlists are the same on both devices, usually within seconds.
-- **Downloads:** when you tap Download, the laptop fetches the song as MP3 into **Music/Echo** and the phone copies it into Echo, so it plays without internet and with the screen locked.
-- **If the browser wipes Echo's data**, opening the home-screen icon brings everything back by itself.
+- **Sync:** at 12 am, if you added a song to a playlist or downloaded one that day, your playlists sync. If Echo is closed at midnight, it syncs the next time you open it. Tap ⚙ → **Sync playlists now** to do it right away.
+- **Downloads:** tap Download on the phone. The laptop fetches the song as MP3 and sends it straight to the phone, which keeps it, so it plays without internet. A copy also stays in **Music/Echo** on the laptop. Keep Echo open until it says it's done.
 
 The laptop has to be on for new songs and sync. Copying songs needs both on the same Wi-Fi in most homes; playlists sync from anywhere.
 
-**How it works.** Both devices hold one random key, made on the laptop. The phone receives it once, encrypted, after you type the code (PBKDF2 plus a one-time ECDH exchange; each code works for one phone and 10 minutes). It is then kept after the `#` in the address, which browsers never send to a server. Playlists go through a free public message relay (EMQX, with HiveMQ as backup), encrypted with that key (AES-256-GCM), so the relay can't read them. Songs go straight from laptop to phone over an encrypted WebRTC connection and never through a server. The code is in [`link.js`](link.js) and [`echo_laptop.py`](echo_laptop.py). Anyone with that address can open your library, so don't share them.
+**How it works.** The laptop and Echo share one key that is written into Echo's public code, so there is no pairing, but the connection is not private: anyone who reads the code could see your playlists or ask your laptop to fetch songs. Playlists go through a free public message relay (EMQX, with HiveMQ as backup). Songs go straight from laptop to phone over WebRTC. The code is in [`link.js`](link.js) and [`echo_laptop.py`](echo_laptop.py).
 
 **Laptop setup** (already done on this laptop): `pip install yt-dlp aiortc cryptography paho-mqtt`, install ffmpeg, copy `echo_dl.py` and `echo_laptop.py` into `~/.echo/`, and run `echo_laptop.py` at login. The log is `~/.echo/laptop.log`.
 
