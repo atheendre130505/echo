@@ -223,6 +223,19 @@ async function loadCur(autoplay = true) {
     const n = PS.loads = (PS.loads || 0) + 1, mine = () => n === PS.loads && cur() === t && PS.src === 'yt';
     waitFor(() => yt.ready, 15000).then(() => autoplay && setTimeout(() => { const st = yt.getPlayerState(); if (mine() && st !== 1 && st !== 3) toast('Tap ▶ to start'); }, 3500),
       () => mine() && toast("YouTube didn't answer. Check your connection, or turn Brave Shields off for Echo", 6000));
+    // Background play: the YouTube player stops when the screen goes off, the phone's own audio player doesn't.
+    // So while it plays, the laptop sends the song (a few seconds) and playback moves over at the same spot.
+    if (S.bgPlay !== false && !ONLAP && !ONLAP_PAGE && !DLX[t.id]) {
+      keepKey();
+      Link.song(t.id).then(blob => {
+        if (!mine()) return;
+        const at = curTime(), go = PS.want;
+        yt.pauseVideo(); PS.src = 'local'; PS.url = URL.createObjectURL(blob); lv.src = PS.url;
+        lv.addEventListener('loadedmetadata', () => { lv.currentTime = at; }, { once: true });
+        if (go) lv.play().catch(() => {});
+        renderPlayer();
+      }).catch(() => {});
+    }
   }
   renderPlayer(); setMediaSession(t);
 }
@@ -504,6 +517,7 @@ function openSettings() {
     <div class="help" id="lapSt">Checking…</div>
     <div class="bar"><button class="btn ghost" id="sNow">Sync playlists now</button></div>
     <div class="tog"><span>Play downloaded copy when available (works offline and in background)</span><input type="checkbox" id="sLoc" ${S.preferLocal ? 'checked' : ''}></div>
+    <div class="tog"><span>Keep playing with the screen off (fetches each song from your laptop while it plays)</span><input type="checkbox" id="sBg" ${S.bgPlay !== false ? 'checked' : ''}></div>
     <div class="bar"><button class="btn acc" id="sSave">Save</button><button class="btn ghost" id="sExp">Back up data</button><label class="btn ghost" style="margin:0;color:var(--tx)">Restore<input type="file" id="sImp" accept="application/json" hidden></label></div>
     
     <p class="help" style="margin-top:18px">Your playlists and music stay on your own devices. Echo is not affiliated with YouTube or Spotify.</p>`);
@@ -513,7 +527,7 @@ function openSettings() {
   status(); onLaptop().then(ok => { ONLAP = ok; status(); });
   $('#sNow', s).onclick = async e => { e.target.disabled = true; e.target.textContent = 'Syncing…'; await syncNow(); e.target.disabled = false; e.target.textContent = 'Sync playlists now'; status(); toast(store.get('syncErr') ? "Couldn't reach your laptop" : 'Playlists synced'); };
   $('#sSave', s).onclick = () => {
-    S.preferLocal = $('#sLoc').checked; saveS(); closeSheet(); toast('Saved'); renderView();
+    S.preferLocal = $('#sLoc').checked; S.bgPlay = $('#sBg').checked; saveS(); closeSheet(); toast('Saved'); renderView();
   };
   $('#sExp', s).onclick = () => {
     const data = {}; for (const k of store.keys()) if (!/^(yt|lrc):/.test(k)) data[k] = store.get(k);
