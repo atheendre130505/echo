@@ -14,6 +14,12 @@ import shutil
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
+try:  # trust the Windows certificate store (antivirus HTTPS scanning breaks yt-dlp's own CA list)
+    import truststore
+    truststore.inject_into_ssl()
+except Exception:
+    pass
+
 import yt_dlp
 
 ID_RE = re.compile(r'^[\w-]{11}$')
