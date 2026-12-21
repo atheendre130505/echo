@@ -208,7 +208,7 @@ function dropCur(msg) { // this song can't be played: say so, carry on with your
 }
 async function loadCur(autoplay = true) {
   const t = cur(); if (!t) return;
-  PS.logged = false; PS.startT = Date.now();
+  PS.logged = false; PS.startT = Date.now(); PS.want = autoplay;
   const localKey = await pickLocal(t);
   if (PS.url) { URL.revokeObjectURL(PS.url); PS.url = null; }
   if (localKey) {
@@ -237,11 +237,26 @@ function onEnded() { if (PS.repeat === 2) { seekTo(0); play(); return; } next(fa
 function next(user = true) {
   if (PS.i < PS.q.length - 1) { PS.i++; loadCur(); }
   else if (PS.repeat === 1 && PS.q.length) { PS.i = 0; loadCur(); }
-  else if (user) toast('That was the last song in your queue', 1600);
+  else { PS.want = false; keep.off(); if (user) toast('That was the last song in your queue', 1600); }
 }
 function prev() { if (curTime() > 3 || PS.i === 0) seekTo(0); else { PS.i--; loadCur(); } }
-function play() { if (!PS.src) { if (cur()) loadCur(); } else if (PS.src === 'local') lv.play().catch(() => {}); else yt.playVideo(); }
-function pause() { if (PS.src === 'local') lv.pause(); else yt.pauseVideo(); }
+function play() { PS.want = true; if (!PS.src) { if (cur()) loadCur(); } else if (PS.src === 'local') lv.play().catch(() => {}); else yt.playVideo(); }
+function pause() { PS.want = false; if (PS.src === 'local') lv.pause(); else yt.pauseVideo(); }
+/* Background play. The phone keeps playing sound from a page only while that page owns a playing audio
+   element, and the YouTube player lives in an iframe. So while a YouTube song plays, a silent looping
+   track runs next to it (the media notification and lock-screen controls stay alive), and if the
+   screen goes off and the player pauses on its own, it is told to play again. */
+const keep = (() => {
+  const n = 8000, b = new DataView(new ArrayBuffer(44 + n)), w = (o, s) => [...s].forEach((c, i) => b.setUint8(o + i, c.charCodeAt(0)));
+  w(0, 'RIFF'); b.setUint32(4, 36 + n, true); w(8, 'WAVEfmt '); b.setUint32(16, 16, true); b.setUint16(20, 1, true); b.setUint16(22, 1, true); b.setUint32(24, 8000, true); b.setUint32(28, 8000, true); b.setUint16(32, 1, true); b.setUint16(34, 8, true); w(36, 'data'); b.setUint32(40, n, true);
+  for (let i = 0; i < n; i++) b.setUint8(44 + i, 128);   // 1 second of silence
+  const a = new Audio(URL.createObjectURL(new Blob([b], { type: 'audio/wav' }))); a.loop = true;
+  return { on: () => { if (a.paused) a.play().catch(() => {}); }, off: () => { if (!a.paused) a.pause(); } };
+})();
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden || PS.src !== 'yt' || !PS.want) return;
+  for (const ms of [300, 1200, 3000]) setTimeout(() => { if (document.hidden && PS.want && PS.src === 'yt' && yt.getPlayerState() !== 1) yt.playVideo(); }, ms);
+});
 function toggle() { if (!cur()) return; PS.playing ? pause() : play(); }
 function seekTo(s) { if (PS.src === 'local') lv.currentTime = s; else yt.seekTo(s); }
 function onYTState(e) {
@@ -290,6 +305,7 @@ let seeking = false;
 function renderPP() {
   const h = ic(PS.playing ? 'pause' : 'play');
   $('#pp').innerHTML = h; $('#miniPP').innerHTML = h;
+  if (PS.src === 'yt' && PS.want) keep.on(); else keep.off();
   if ('mediaSession' in navigator) try { navigator.mediaSession.playbackState = PS.playing ? 'playing' : 'paused'; } catch {}
   $$('.row').forEach(r => r.classList.toggle('cur', !!cur() && r.dataset.id === cur().id));
 }
@@ -321,11 +337,13 @@ const KEY = /~([\w-]{43})$/;                                // old home-screen i
 function keepKey() { Link.use(PAIR); }
 // Changes are only noted here. At 12 am, if a song was added to a playlist or downloaded,
 // the playlists sync. A closed page can't wake up, so a missed midnight syncs at the next open.
-const scheduleSync = () => store.set('dirty', 1);
-const midnight = () => new Date().setHours(0, 0, 0, 0);    // the last 12 am
-function nightlySync() { if (store.get('dirty') && (store.get('lastSync') || 0) < midnight()) syncNow(); }
-(function atMidnight() { setTimeout(() => { nightlySync(); atMidnight(); }, midnight() + DAY - Date.now() + 1000); })();
+// Sync now runs on open, soon after a change, when you come back to the app, and every 5 minutes while it is open.
+let syncTimer = 0;
+const scheduleSync = () => { store.set('dirty', 1); clearTimeout(syncTimer); syncTimer = setTimeout(() => syncNow(), 4000); };
+function autoSync(force) { if (document.hidden || syncing) return; if (!force && Date.now() - (store.get('lastTry') || 0) < 60000) return; syncNow(); }
+setInterval(() => autoSync(), 5 * 60000);
 async function line_() { // how to reach the shared copy from here
+  keepKey();                                         // the phone must hold the key before it can ask the laptop anything
   ONLAP = await onLaptop();
   const http = async body => { const r = await fetch(HELPER + '/state', body ? { method: 'POST', body: JSON.stringify(body) } : {}); if (!r.ok) throw new Error('laptop service ' + r.status); return r.json(); };
   if (ONLAP) return { get: () => http(), put: b => http(b) };
@@ -333,6 +351,7 @@ async function line_() { // how to reach the shared copy from here
 }
 function syncNow() {
   return syncing || (syncing = (async () => {
+    store.set('lastTry', Date.now());
     const L = await line_(); if (!L) return;
     for (let tries = 0; ; tries++) {
       const got = await L.get(), R = got.state || {};
@@ -490,7 +509,7 @@ function openSettings() {
     <p class="help" style="margin-top:18px">Your playlists and music stay on your own devices. Echo is not affiliated with YouTube or Spotify.</p>`);
   const status = () => { const st = $('#lapSt'), last = store.get('lastSync'), err = store.get('syncErr'); if (!st) return;
     st.textContent = (ONLAP ? '✓ This is your laptop. Songs you download on your phone are also saved in Music/Echo. ' : err ? 'Your laptop was off or not reachable at the last try. ' : '')
-      + (last ? 'Playlists last synced ' + new Date(last).toLocaleString() + '.' : 'Playlists not synced yet.') + ' They sync at 12 am when something changed.'; };
+      + (last ? 'Playlists last synced ' + new Date(last).toLocaleString() + '.' : 'Playlists not synced yet.') + ' They sync automatically whenever your laptop is on.'; };
   status(); onLaptop().then(ok => { ONLAP = ok; status(); });
   $('#sNow', s).onclick = async e => { e.target.disabled = true; e.target.textContent = 'Syncing…'; await syncNow(); e.target.disabled = false; e.target.textContent = 'Sync playlists now'; status(); toast(store.get('syncErr') ? "Couldn't reach your laptop" : 'Playlists synced'); };
   $('#sSave', s).onclick = () => {
@@ -624,6 +643,8 @@ idb.kvGet('settings').then(saved => { if (saved && !localStorage.getItem('echo:s
 for (const k of ['syncGist', 'inboxStore', 'laptop', 'helperSeen', 'pullNoted']) store.del(k);
 renderView();
 if (ONLAP_PAGE && location.hash === '#connect') { history.replaceState(null, '', '#library'); renderView(); setTimeout(openSettings, 300); }
-setTimeout(nightlySync, 800);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) nightlySync(); });
+keepKey();
+setTimeout(() => autoSync(true), 800);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) autoSync(); });
+window.addEventListener('online', () => autoSync(true));
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
