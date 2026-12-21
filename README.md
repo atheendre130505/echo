@@ -24,7 +24,7 @@ When you change a file later, increase the `?v=2` in `index.html` so phones load
 
 **Nothing to set up.** Echo on the phone finds the laptop by itself whenever the laptop is on (Echo's service starts with Windows). On the laptop, open Echo at **http://localhost:8977** (the Echo icon on the desktop).
 
-- **Sync:** at 12 am, if you added a song to a playlist or downloaded one that day, your playlists sync. If Echo is closed at midnight, it syncs the next time you open it. Tap ⚙ → **Sync playlists now** to do it right away.
+- **Sync:** playlists sync when you open Echo, a few seconds after you change one, when you come back to the app, and every 5 minutes while it is open. Tap ⚙ → **Sync playlists now** to do it right away.
 - **Downloads:** tap Download on the phone. The laptop fetches the song as MP3 and sends it straight to the phone, which keeps it, so it plays without internet. A copy also stays in **Music/Echo** on the laptop. Keep Echo open until it says it's done.
 
 The laptop has to be on for new songs and sync. Copying songs needs both on the same Wi-Fi in most homes; playlists sync from anywhere.
